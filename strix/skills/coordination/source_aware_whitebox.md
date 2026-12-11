@@ -25,13 +25,13 @@ Increase white-box coverage by combining source-aware triage with dynamic valida
 - `opengrep`: fast security-first triage and custom pattern scans
 - `ast-grep` (`sg`): structural pattern hunting and targeted repo mapping
 - `tree-sitter`: syntax-aware parsing support for symbol and route extraction
-- `gitleaks` + `trufflehog`: complementary secret detection (working tree and history coverage)
+- `gitleaks` + `kingfisher`: complementary secret detection (working tree and history coverage; kingfisher also checks whether a secret is still live)
 - `trivy fs`: dependency, misconfiguration, license, and secret checks
 
 Coverage target per repository:
 - one `opengrep` pass
 - one AST structural pass (`sg` and/or `tree-sitter`)
-- one secrets pass (`gitleaks` and/or `trufflehog`)
+- one secrets pass (`gitleaks` and/or `kingfisher`)
 - one `trivy fs` pass
 
 ## Agent Delegation Guidance

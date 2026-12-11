@@ -24,13 +24,22 @@ Endpoints (all but /health require header x-worker-key == $PENTEST_WORKER_KEY):
   GET  /jobs/<id>/findings-> 200 the findings JSONL (text)
 
 One job at a time: a POST while a job runs is refused with 409.
+
+A job with "kind": "repository" reviews source code instead of attacking a
+site. Its target is a GitHub repository address; the authorisation must name
+"owner/repo". The worker clones the repository itself (an optional
+"cloneToken", a short-lived GitHub App token, reaches git through the
+environment and is never stored, returned or logged), Strix reads the code
+with no live target in scope, and the clone is deleted when the job ends.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -43,6 +52,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 WORKSPACE = Path(os.environ.get("PENTEST_WORKSPACE", "/workspace/jobs"))
+STRIX_BIN = os.environ.get("PENTEST_STRIX_BIN", "/app/.venv/bin/strix")
 MODES = {"quick", "standard", "deep"}
 WATCHDOG_SECONDS = 30
 WATCHDOG_FAILS = 3
@@ -120,19 +130,39 @@ def _target_answers(host: str, scheme: str, port: int) -> bool:
         return False
 
 
+REPO_RE = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?")
+
+
 def validate(body: dict) -> dict:
+    kind = str(body.get("kind", "site")).strip() or "site"
+    if kind not in ("site", "repository"):
+        raise Refused("kind must be site or repository")
     target = str(body.get("target", "")).strip()
     if not target:
         raise Refused("target is required")
-    if "://" not in target:
-        target = "https://" + target
-    host, scheme, port = _host_port(target)
-
     auth = str(body.get("authorization", ""))
     if not auth.strip():
         raise Refused("authorization is required")
-    if not _authorises(auth, host):
-        raise Refused(f"the authorisation does not name {host}")
+
+    token = ""
+    if kind == "repository":
+        m = REPO_RE.fullmatch(target)
+        if not m or m.group(2) in (".", ".."):
+            raise Refused("a repository target must look like https://github.com/owner/repo")
+        slug = f"{m.group(1)}/{m.group(2)}"
+        target = f"https://github.com/{slug}"
+        if not _authorises(auth, slug):
+            raise Refused(f"the authorisation does not name {slug}")
+        token = body.get("cloneToken") or ""
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{0,400}", token):
+            raise Refused("cloneToken is not a token")
+        host, scheme, port = "github.com", "https", 443
+    else:
+        if "://" not in target:
+            target = "https://" + target
+        host, scheme, port = _host_port(target)
+        if not _authorises(auth, host):
+            raise Refused(f"the authorisation does not name {host}")
 
     budget = body.get("budgetUsd")
     try:
@@ -155,12 +185,14 @@ def validate(body: dict) -> dict:
     if not os.environ.get("STRIX_LLM") or not os.environ.get("LLM_API_KEY"):
         raise Refused("the worker has no model configured")
 
-    _check_target_allowed(host)
-    if not _target_answers(host, scheme, port):
-        raise Refused(f"{target} does not answer; nothing was tested")
+    if kind == "site":
+        _check_target_allowed(host)
+        if not _target_answers(host, scheme, port):
+            raise Refused(f"{target} does not answer; nothing was tested")
 
-    return {"target": target, "host": host, "scheme": scheme, "port": port,
-            "authorization": auth, "budget": budget, "minutes": minutes, "mode": mode}
+    return {"kind": kind, "target": target, "host": host, "scheme": scheme, "port": port,
+            "authorization": auth, "budget": budget, "minutes": minutes, "mode": mode,
+            "cloneToken": token}
 
 
 class Job:
@@ -181,6 +213,7 @@ class Job:
     def as_dict(self) -> dict:
         return {
             "jobId": self.id, "status": self.status, "detail": self.detail,
+            "kind": self.spec["kind"],
             "target": self.spec["target"], "mode": self.spec["mode"],
             "maxBudgetUsd": self.spec["budget"], "maxMinutes": self.spec["minutes"],
             "startedAt": datetime.fromtimestamp(self.started, timezone.utc).isoformat(),
@@ -196,8 +229,41 @@ def _scope(target: str) -> str:
             f"Do not run any test that can take a service down.")
 
 
+def _code_scope(slug: str) -> str:
+    return (f"This is a source code security review of the repository {slug}, which is in the workspace. "
+            "Read the code and report real, exploitable weaknesses, each with the file and line, why it is "
+            "exploitable, and a concrete patch. Nothing outside the workspace is in scope: do not send "
+            "requests to any deployed site, API or address found in the code, and do not use any secret "
+            "found in the code.")
+
+
+def _clone(job: Job) -> Path:
+    """Shallow-clone the repository into the job folder. The token, when there is
+    one, goes to git through the environment, so it is in no command line."""
+    dest = job.dir / "source"
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    token = job.spec.pop("cloneToken", "")
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env.update(GIT_CONFIG_COUNT="1",
+                   GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                   GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}")
+    try:
+        done = subprocess.run(["git", "clone", "--depth=1", "--single-branch", job.spec["target"], str(dest)],
+                              env=env, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("cloning the repository took more than five minutes") from None
+    if done.returncode != 0:
+        # git's own message can quote the address but never the header; keep one line.
+        last = (done.stderr.strip().splitlines() or ["no message"])[-1]
+        raise RuntimeError(f"could not clone the repository: {last[:200]}")
+    shutil.rmtree(dest / ".git", ignore_errors=True)
+    return dest
+
+
 def _watchdog(job: Job) -> None:
     host, port = job.spec["host"], job.spec["port"]
+    probe = job.spec["kind"] == "site"
     fails = 0
     deadline = job.started + job.spec["minutes"] * 60
     while not job._stop.wait(WATCHDOG_SECONDS):
@@ -207,6 +273,8 @@ def _watchdog(job: Job) -> None:
             job.detail = f"stopped at the {job.spec['minutes']} minute limit"
             _terminate(job)
             return
+        if not probe:
+            continue
         try:
             with socket.create_connection((host, port), timeout=10):
                 fails = 0
@@ -253,11 +321,25 @@ def _collect(job: Job) -> None:
     except (OSError, ValueError):
         return
     target = job.spec["target"].rstrip("/")
+    code = job.spec["kind"] == "repository"
     out = job.dir / "findings.jsonl"
     with out.open("w") as fh:
         for v in vulns if isinstance(vulns, list) else []:
             endpoint = str(v.get("endpoint") or "")
-            asset = (target + endpoint.split(",")[0]) if endpoint.startswith("/") else (endpoint or job.spec["target"])
+            locations = [loc for loc in (v.get("code_locations") or []) if isinstance(loc, dict)]
+            if code:
+                # A path inside the clone is shown relative to the repository.
+                place = endpoint.split(",")[0].strip()
+                if locations and locations[0].get("file"):
+                    place = str(locations[0]["file"])
+                    if locations[0].get("start_line"):
+                        place += f":{locations[0]['start_line']}"
+                for prefix in (str(job.dir / "source") + "/", "/workspace/source/", "source/"):
+                    if place.startswith(prefix):
+                        place = place[len(prefix):]
+                asset = f"{target}:{place}" if place else target
+            else:
+                asset = (target + endpoint.split(",")[0]) if endpoint.startswith("/") else (endpoint or job.spec["target"])
             cwe = str(v.get("cwe") or "")
             if cwe and not cwe.startswith("CWE-"):
                 cwe = "CWE-" + cwe
@@ -270,8 +352,12 @@ def _collect(job: Job) -> None:
                 "description": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("description", "impact", "technical_analysis")) if s),
                 "remediation": str(v.get("remediation_steps", "")),
                 "poc": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("poc_description", "poc_script_code")) if s),
-                "asset": asset, "asset_type": "web", "cwe": cwe,
-                "tags": ["pentest-ai", "needs-review"] + ([str(v["cve"])] if v.get("cve") else []),
+                "asset": asset, "asset_type": "code" if code else "web", "cwe": cwe,
+                "code_locations": [
+                    {k: loc.get(k) for k in ("file", "start_line", "end_line", "snippet", "fix_before", "fix_after")}
+                    for loc in locations
+                ],
+                "tags": ["code-review-ai" if code else "pentest-ai", "needs-review"] + ([str(v["cve"])] if v.get("cve") else []),
             }
             fh.write(json.dumps(finding) + "\n")
             job.findings.append(finding)
@@ -280,12 +366,18 @@ def _collect(job: Job) -> None:
 def run_job(job: Job) -> None:
     spec = job.spec
     (job.dir / "authorization.txt").write_text(spec["authorization"])
-    cmd = ["/app/.venv/bin/strix", "-n", "-t", spec["target"], "-m", spec["mode"],
-           "--max-budget", str(spec["budget"]), "--instruction", _scope(spec["target"])]
     env = dict(os.environ, STRIX_RUNTIME_BACKEND="local", STRIX_DISABLE_PROXY="1")
     log = (job.dir / "strix.log").open("w")
     watch = threading.Thread(target=_watchdog, args=(job,), daemon=True)
     try:
+        if spec["kind"] == "repository":
+            source = _clone(job)
+            slug = spec["target"].split("github.com/", 1)[1]
+            cmd = [STRIX_BIN, "-n", "-t", str(source), "-m", spec["mode"],
+                   "--max-budget", str(spec["budget"]), "--instruction", _code_scope(slug)]
+        else:
+            cmd = [STRIX_BIN, "-n", "-t", spec["target"], "-m", spec["mode"],
+                   "--max-budget", str(spec["budget"]), "--instruction", _scope(spec["target"])]
         job.proc = subprocess.Popen(cmd, cwd=job.dir, stdout=log, stderr=subprocess.STDOUT, env=env)
         watch.start()
         code = job.proc.wait()
@@ -305,6 +397,9 @@ def run_job(job: Job) -> None:
     finally:
         job._stop.set()
         log.close()
+        spec.pop("cloneToken", None)
+        # A customer's code does not stay on the worker after the review.
+        shutil.rmtree(job.dir / "source", ignore_errors=True)
         job.ended = time.time()
 
 

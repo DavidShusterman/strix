@@ -57,7 +57,8 @@ PY
 xargs -r -n 200 sg run --pattern '$F($$$ARGS)' --json=stream < "$ART/sg-targets.txt" \
   > "$ART/ast-grep.json" 2> "$ART/ast-grep.log" || true
 gitleaks detect --source . --report-format json --report-path "$ART/gitleaks.json" || true
-trufflehog filesystem --no-update --json --no-verification . > "$ART/trufflehog.json" || true
+kingfisher scan . --format json --output "$ART/kingfisher.json" --no-update-check || true
+osv-scanner scan source -r . --format json --output-file "$ART/osv-scanner.json" || true
 # Keep trivy focused on vuln/misconfig (secrets already covered above) and increase timeout for large repos
 trivy fs --scanners vuln,misconfig --timeout 30m --offline-scan \
   --format json --output "$ART/trivy-fs.json" . || true
@@ -145,7 +146,7 @@ Detect hardcoded credentials:
 
 ```bash
 gitleaks detect --source . --report-format json --report-path /workspace/.source-aware/gitleaks.json
-trufflehog filesystem --json . > /workspace/.source-aware/trufflehog.json
+kingfisher scan . --format json --output /workspace/.source-aware/kingfisher.json --no-update-check
 ```
 
 Run repository-wide dependency and config checks:

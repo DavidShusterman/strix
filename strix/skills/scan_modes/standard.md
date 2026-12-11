@@ -22,7 +22,7 @@ Systematic testing across the full attack surface. Understand the application be
 - Trace input vectors: forms, APIs, file uploads, headers, cookies
 - Review authentication and authorization flows
 - Analyze database interactions and ORM usage
-- Check dependencies and repo risks with `trivy fs`, `gitleaks`, and `trufflehog`
+- Check dependencies and repo risks with `trivy fs`, `osv-scanner`, `gitleaks`, and `kingfisher`
 - Understand the data model and sensitive data locations
 
 **Blackbox (no source)**

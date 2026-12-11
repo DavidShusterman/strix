@@ -1,0 +1,151 @@
+"""Source-code jobs of the worker: what is refused, what runs, what is left behind.
+
+Run from the repository root:  python3 -m unittest discover -s worker/tests -v
+The clone tests reach github.com (a tiny public repository); Strix itself is
+replaced by a script, so no model is called.
+"""
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+TMP = tempfile.mkdtemp(prefix="worker-test-")
+FAKE = Path(TMP) / "fake-strix"
+# Stands in for Strix: records its arguments and what it could see, then writes
+# one finding the way Strix does.
+FAKE.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+target = args[args.index("-t") + 1]
+run = Path("strix_runs/run1"); run.mkdir(parents=True)
+(run / "run.json").write_text(json.dumps({"llm_usage": {"cost": 0.12}}))
+(run / "seen.json").write_text(json.dumps({
+    "args": args, "files": sorted(os.listdir(target)) if os.path.isdir(target) else None,
+    "env": {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")},
+}))
+(run / "vulnerabilities.json").write_text(json.dumps([{
+    "id": "v1", "severity": "HIGH", "title": "SQL injection", "description": "d", "cwe": "89",
+    "code_locations": [{"file": "app/db.py", "start_line": 7, "end_line": 9,
+                        "snippet": "q", "fix_before": "a", "fix_after": "b"}],
+}]))
+""")
+FAKE.chmod(FAKE.stat().st_mode | stat.S_IXUSR)
+
+os.environ.update(PENTEST_WORKSPACE=str(Path(TMP) / "jobs"), PENTEST_STRIX_BIN=str(FAKE),
+                  STRIX_LLM="test/model", LLM_API_KEY="not-a-real-key")
+import server  # noqa: E402
+
+REPO = "https://github.com/octocat/Hello-World"
+SECRET = "ghs_THISISAFAKETOKEN1234567890"
+
+
+def body(**over):
+    base = {"kind": "repository", "target": REPO, "authorization": "We may review octocat/Hello-World.",
+            "budgetUsd": 1, "minutes": 5}
+    base.update(over)
+    return base
+
+
+def everything_under(path: Path) -> str:
+    out = []
+    for f in path.rglob("*"):
+        if f.is_file():
+            out.append(f.read_text(errors="replace"))
+    return "\n".join(out)
+
+
+class Refusals(unittest.TestCase):
+    def refused(self, text, **over):
+        with self.assertRaises(server.Refused) as ctx:
+            server.validate(body(**over))
+        self.assertIn(text, str(ctx.exception))
+
+    def test_accepts_a_named_repository(self):
+        spec = server.validate(body())
+        self.assertEqual(spec["kind"], "repository")
+        self.assertEqual(spec["target"], REPO)
+        self.assertEqual(server.validate(body(target=REPO + ".git"))["target"], REPO)
+
+    def test_authorisation_must_name_owner_and_repo(self):
+        self.refused("does not name", authorization="We may review Hello-World.")
+        self.refused("does not name", authorization="We may review octocat/Hello-World-2.")
+        self.refused("does not name", authorization="We may review evil/octocat/Hello-World.x")
+        self.refused("authorization is required", authorization="  ")
+
+    def test_only_github_repository_addresses(self):
+        for bad in ("https://gitlab.com/a/b", "http://github.com/a/b", "https://github.com/a",
+                    "https://github.com/a/b/tree/main", "https://github.com/a/b;rm -rf /",
+                    "https://github.com/a/..", "/etc", "file:///etc", "https://github.com.evil.net/a/b"):
+            self.refused("must look like", target=bad, authorization="We may review a/b.")
+
+    def test_token_must_look_like_a_token(self):
+        self.refused("cloneToken", cloneToken="abc def")
+        self.refused("cloneToken", cloneToken="x\nAUTHORIZATION: evil")
+        self.refused("cloneToken", cloneToken=["x"])
+
+    def test_unknown_kind(self):
+        self.refused("kind must be", kind="folder")
+
+    def test_site_jobs_keep_their_gates(self):
+        with self.assertRaises(server.Refused) as ctx:
+            server.validate({"target": "https://localhost", "authorization": "We may test localhost.",
+                             "budgetUsd": 1, "minutes": 5})
+        self.assertNotIn("must look like", str(ctx.exception))
+
+
+class Runs(unittest.TestCase):
+    def run_job(self, **over):
+        job = server.Job(server.validate(body(**over)))
+        server.run_job(job)
+        return job
+
+    def test_reviews_the_clone_and_deletes_it(self):
+        # No token: the practice repository is public, and GitHub rejects a
+        # made-up token even there (the next test relies on that).
+        job = self.run_job()
+        self.assertEqual(job.status, "completed", job.detail)
+        seen = json.loads((job.dir / "strix_runs/run1/seen.json").read_text())
+        self.assertIn("README", seen["files"])
+        self.assertNotIn(".git", seen["files"])
+        self.assertEqual(seen["args"][seen["args"].index("-t") + 1], str(job.dir / "source"))
+        # Strix never receives git's credentials.
+        self.assertEqual(seen["env"], {})
+        finding = job.findings[0]
+        self.assertEqual(finding["asset"], REPO + ":app/db.py:7")
+        self.assertEqual(finding["asset_type"], "code")
+        self.assertEqual(finding["code_locations"][0]["fix_after"], "b")
+        self.assertEqual(job.cost, 0.12)
+        # The customer's code is gone.
+        self.assertFalse((job.dir / "source").exists())
+        self.assertNotIn("cloneToken", job.spec)
+
+    def test_a_repository_that_cannot_be_cloned_fails_cleanly(self):
+        job = self.run_job(target="https://github.com/octocat/no-such-repository-8200",
+                           authorization="We may review octocat/no-such-repository-8200.",
+                           cloneToken=SECRET)
+        self.assertEqual(job.status, "failed")
+        self.assertIn("could not clone", job.detail)
+        self.assertEqual(job.findings, [])
+        self.assertFalse((job.dir / "source").exists())
+        # The token was sent to GitHub (which rejected it) and is kept nowhere.
+        self.assertNotIn(SECRET, json.dumps(job.as_dict()) + json.dumps(job.spec) + everything_under(job.dir))
+
+    def test_a_crashing_review_still_deletes_the_code(self):
+        old = server.STRIX_BIN
+        server.STRIX_BIN = "/nonexistent/strix"
+        try:
+            job = self.run_job()
+        finally:
+            server.STRIX_BIN = old
+        self.assertEqual(job.status, "failed")
+        self.assertFalse((job.dir / "source").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
