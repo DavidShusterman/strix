@@ -1,0 +1,202 @@
+# Structural injection rules (no request source required): the dangerous
+# construction itself is the lead. Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.javascript.sql-injection-string-build
+    message: >-
+      A SQL statement is assembled with string concatenation or a template
+      literal and passed to a query function. If any interpolated value can be
+      influenced by a user, they can rewrite the query (data theft, login
+      bypass, data destruction). Keep the SQL text constant and pass values
+      as bound parameters (`?` / `$1` placeholders), or use a tagged template
+      such as Prisma's `$queryRaw` that parameterises automatically.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: $DB.$METHOD($SQL, ...)
+              - metavariable-regex:
+                  metavariable: $METHOD
+                  regex: ^(?:query|execute|raw|whereRaw|orderByRaw|havingRaw|literal|prepare|all|get|run|each|exec)$
+          - pattern: $DB.$queryRawUnsafe($SQL, ...)
+          - pattern: $DB.$executeRawUnsafe($SQL, ...)
+      - metavariable-pattern:
+          metavariable: $SQL
+          pattern-either:
+            - pattern: "`...${$EXPR}...`"
+            - pattern: $LEFT + $RIGHT
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: (?is)^[`"'(\s]*(?:select\s.+\sfrom|insert\s+into|update\s.+\sset|delete\s+from|drop\s+table|alter\s+table|create\s+table|with\s.+\sas)\b
+      - pattern-not: $DB.$ANY("..." + "...", ...)
+      - pattern-not: $DB.$ANY($STR + parseInt(...), ...)
+      - pattern-not: $DB.$ANY($STR + Number(...), ...)
+
+  - id: 8200.javascript.child-process-exec-dynamic-command
+    message: >-
+      A shell command line is built with string concatenation or a template
+      literal and run through `child_process.exec`/`execSync` (or `spawn`
+      with `shell: true`). If any interpolated value can be influenced by a
+      user, shell metacharacters let them run arbitrary commands on the
+      server. Use `execFile`/`spawn` with a fixed program and an argument
+      array so no shell parses the value.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: exec($CMD, ...)
+          - pattern: execSync($CMD, ...)
+          - pattern: child_process.exec($CMD, ...)
+          - pattern: child_process.execSync($CMD, ...)
+          - pattern: cp.exec($CMD, ...)
+          - pattern: cp.execSync($CMD, ...)
+          - pattern: require("child_process").exec($CMD, ...)
+          - pattern: require("child_process").execSync($CMD, ...)
+          - pattern: "spawn($CMD, ..., {..., shell: true, ...})"
+          - pattern: "spawnSync($CMD, ..., {..., shell: true, ...})"
+          - pattern: "child_process.spawn($CMD, ..., {..., shell: true, ...})"
+          - pattern: "child_process.spawnSync($CMD, ..., {..., shell: true, ...})"
+      - metavariable-pattern:
+          metavariable: $CMD
+          pattern-either:
+            - pattern: "`...${$EXPR}...`"
+            - pattern: $LEFT + $RIGHT
+      - pattern-not: $F("..." + "...", ...)
+
+  - id: 8200.javascript.eval-dynamic-code
+    message: >-
+      Code that is not a fixed string is evaluated at runtime (`eval`,
+      `new Function`, `vm.runIn*Context`, or a string passed to
+      `setTimeout`/`setInterval`). If any part of that string can be
+      influenced by a user, they can run arbitrary JavaScript in the
+      server or in other users' browsers. Replace the dynamic evaluation with
+      `JSON.parse` for data, or a lookup table of allowed functions.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-95: Eval Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: low
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: eval($CODE)
+          - pattern: new Function(..., $CODE)
+          - pattern: vm.runInNewContext($CODE, ...)
+          - pattern: vm.runInThisContext($CODE, ...)
+          - pattern: vm.runInContext($CODE, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern: setTimeout($CODE, ...)
+                  - pattern: setInterval($CODE, ...)
+              - metavariable-pattern:
+                  metavariable: $CODE
+                  pattern-either:
+                    - pattern: "`...${$EXPR}...`"
+                    - pattern: $STR + $RIGHT
+              - metavariable-regex:
+                  metavariable: $CODE
+                  regex: ^[`"']
+      - pattern-not: eval("...")
+      - pattern-not: new Function(..., "...")
+      - pattern-not: vm.$RUN("...", ...)
+
+  - id: 8200.javascript.node-serialize-unserialize
+    message: >-
+      `unserialize()` from the `node-serialize` (or `serialize-to-js`)
+      package executes functions embedded in the serialized text. Anyone who
+      controls the input, for example a cookie or request body, gets remote
+      code execution. Use `JSON.parse` for data exchange and never
+      deserialize untrusted input with a format that can carry code.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              $LIB = require("$PKG")
+              ...
+          - pattern-inside: |
+              import $LIB from "$PKG"
+              ...
+          - pattern-inside: |
+              import * as $LIB from "$PKG"
+              ...
+      - metavariable-regex:
+          metavariable: $PKG
+          regex: ^(?:node-serialize|serialize-to-js)$
+      - pattern-either:
+          - pattern: $LIB.unserialize(...)
+          - pattern: $LIB.deserialize(...)
+
+  - id: 8200.javascript.mongodb-where-dynamic
+    message: >-
+      A MongoDB `$where` clause is built from a non-constant string. `$where`
+      runs JavaScript inside the database, so any user-influenced part allows
+      NoSQL injection: reading other users' documents, bypassing filters or
+      stalling the database. Replace `$where` with normal query operators
+      (`$eq`, `$gt`, `$in`, ...) and typed values.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-943: Improper Neutralization of Special Elements in Data Query Logic"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: "({..., $where: $JS, ...})"
+          - pattern: $QUERY.$where($JS)
+      - pattern-not: "({..., $where: \"...\", ...})"
+      - pattern-not: $QUERY.$where("...")
+      - pattern-not: "({..., $where: function(...) {...}, ...})"
+      - pattern-not: "({..., $where: (...) => $BODY, ...})"
+
+  - id: 8200.javascript.mass-assignment-request-body
+    message: >-
+      The whole request body is passed to a database create/update call. A
+      client can add fields the form never offered (`role`, `isAdmin`,
+      `balance`, `userId`, ...) and they will be stored, which leads to
+      privilege escalation or tampering with other users' records. Pick the
+      allowed fields explicitly (or validate with a strict schema) before
+      writing.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-915: Improperly Controlled Modification of Dynamically-Determined Object Attributes"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $MODEL.create($REQ.body, ...)
+          - pattern: $MODEL.insertOne($REQ.body, ...)
+          - pattern: $MODEL.insertMany($REQ.body, ...)
+          - pattern: new $MODEL($REQ.body)
+          - pattern: $MODEL.findByIdAndUpdate($ID, $REQ.body, ...)
+          - pattern: $MODEL.findOneAndUpdate($FILTER, $REQ.body, ...)
+          - pattern: $MODEL.updateOne($FILTER, $REQ.body, ...)
+          - pattern: "$MODEL.updateOne($FILTER, {$set: $REQ.body}, ...)"
+          - pattern: "$MODEL.findByIdAndUpdate($ID, {$set: $REQ.body}, ...)"
+          - pattern: $DOC.update($REQ.body, ...)
+          - pattern: Object.assign($DOC, $REQ.body)
+          - pattern: "$MODEL.create({..., data: $REQ.body, ...})"
+          - pattern: "$MODEL.update({..., data: $REQ.body, ...})"
+          - pattern: "$MODEL.upsert({..., create: $REQ.body, ...})"
+      - metavariable-regex:
+          metavariable: $REQ
+          regex: ^(?:req|request|ctx\.request)$

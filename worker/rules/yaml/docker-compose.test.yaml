@@ -1,0 +1,85 @@
+# Test fixture for docker-compose.yaml. All credential values are fake.
+services:
+  web:
+    image: example/web:1.4
+    # ruleid: 8200.yaml.compose-privileged-container
+    privileged: true
+    # ruleid: 8200.yaml.compose-host-namespace
+    network_mode: host
+    volumes:
+      - ./data:/data
+      # ruleid: 8200.yaml.compose-docker-socket-mount
+      - /var/run/docker.sock:/var/run/docker.sock
+    cap_add:
+      # ruleid: 8200.yaml.compose-dangerous-capability
+      - SYS_ADMIN
+      # ok: 8200.yaml.compose-dangerous-capability
+      - NET_BIND_SERVICE
+    security_opt:
+      # ruleid: 8200.yaml.compose-dangerous-capability
+      - seccomp:unconfined
+      # ok: 8200.yaml.compose-dangerous-capability
+      - no-new-privileges:true
+    environment:
+      # ruleid: 8200.yaml.compose-hardcoded-secret-env
+      SESSION_SECRET: fixture-not-real-0001
+      # ok: 8200.yaml.compose-hardcoded-secret-env
+      API_TOKEN: ${API_TOKEN}
+      # ok: 8200.yaml.compose-hardcoded-secret-env
+      NODE_ENV: production
+    ports:
+      # ok: 8200.yaml.compose-database-port-published
+      - "443:8443"
+
+  agent:
+    image: example/agent:2
+    # ruleid: 8200.yaml.compose-privileged-container
+    privileged: true
+    # ruleid: 8200.yaml.compose-host-namespace
+    pid: host
+    volumes:
+      - type: bind
+        # ruleid: 8200.yaml.compose-docker-socket-mount
+        source: /var/run/docker.sock
+        target: /docker.sock
+
+  db:
+    image: postgres:16
+    # ok: 8200.yaml.compose-privileged-container
+    privileged: false
+    # ok: 8200.yaml.compose-host-namespace
+    network_mode: bridge
+    environment:
+      # ruleid: 8200.yaml.compose-hardcoded-secret-env
+      - POSTGRES_PASSWORD=fixture-not-real-0002
+      # ok: 8200.yaml.compose-hardcoded-secret-env
+      - POSTGRES_USER=app
+      # ok: 8200.yaml.compose-hardcoded-secret-env
+      - POSTGRES_PASSWORD_FILE=/run/secrets/db_password
+    ports:
+      # ruleid: 8200.yaml.compose-database-port-published
+      - "5432:5432"
+    volumes:
+      # ok: 8200.yaml.compose-docker-socket-mount
+      - pgdata:/var/lib/postgresql/data
+
+  cache:
+    image: redis:7
+    # ok: 8200.yaml.compose-privileged-container
+    read_only: true
+    # ok: 8200.yaml.compose-host-namespace
+    restart: unless-stopped
+    volumes:
+      # ok: 8200.yaml.compose-docker-socket-mount
+      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
+    ports:
+      # ruleid: 8200.yaml.compose-database-port-published
+      - 6379:6379
+      # ok: 8200.yaml.compose-database-port-published
+      - "127.0.0.1:6380:6379"
+    cap_add:
+      # ruleid: 8200.yaml.compose-dangerous-capability
+      - ALL
+
+volumes:
+  pgdata:

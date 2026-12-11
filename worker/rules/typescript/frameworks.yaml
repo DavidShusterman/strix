@@ -1,0 +1,58 @@
+# TypeScript-only framework rules (Angular, TypeORM).
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.typescript.angular-bypass-security-trust
+    message: >-
+      Angular's built-in XSS protection is switched off for this value with
+      `bypassSecurityTrust*`. If the value is not a constant (user content,
+      route parameters, API data), an attacker can inject script, a
+      `javascript:` URL or a hostile resource into the page. Let Angular
+      sanitise the value (plain binding), or sanitise it yourself with
+      `DomSanitizer.sanitize(SecurityContext.HTML, value)` before trusting it.
+    severity: WARNING
+    languages: [typescript]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $SAN.bypassSecurityTrustHtml($VALUE)
+          - pattern: $SAN.bypassSecurityTrustScript($VALUE)
+          - pattern: $SAN.bypassSecurityTrustUrl($VALUE)
+          - pattern: $SAN.bypassSecurityTrustResourceUrl($VALUE)
+          - pattern: $SAN.bypassSecurityTrustStyle($VALUE)
+      - pattern-not: $SAN.$METHOD("...")
+
+  - id: 8200.typescript.typeorm-query-builder-interpolation
+    message: >-
+      A TypeORM query-builder condition is written as a template literal or
+      concatenated string with a value embedded in it. TypeORM sends this
+      text to the database as raw SQL, so a user-influenced value allows SQL
+      injection. Use named parameters instead:
+      `.where("user.name = :name", { name })`.
+    severity: ERROR
+    languages: [typescript]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $QB.where($COND, ...)
+          - pattern: $QB.andWhere($COND, ...)
+          - pattern: $QB.orWhere($COND, ...)
+          - pattern: $QB.having($COND, ...)
+          - pattern: $QB.andHaving($COND, ...)
+          - pattern: $QB.orderBy($COND, ...)
+          - pattern: $QB.addOrderBy($COND, ...)
+      - pattern-inside: |
+          $ANY.createQueryBuilder(...). ... .$LAST(...)
+      - metavariable-pattern:
+          metavariable: $COND
+          pattern-either:
+            - pattern: "`...${$EXPR}...`"
+            - pattern: $LEFT + $RIGHT
+      - pattern-not: $QB.$M("..." + "...", ...)

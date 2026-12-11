@@ -1,0 +1,220 @@
+# JWT handling, password hashing, randomness, ciphers and TLS verification.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.python.jwt-signature-verification-disabled
+    message: >-
+      The JWT is decoded with signature verification turned off
+      (`verify_signature: False` or `verify=False`). The claims are then
+      whatever the sender wrote: an attacker can forge a token for any user
+      or role and it will be accepted. Decode with the key and a pinned
+      algorithm list: `jwt.decode(token, key, algorithms=["HS256"])`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: jwt.decode(..., verify=False, ...)
+      - pattern: 'jose.jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: jwt.get_unverified_claims(...)
+      - pattern: jose.jwt.get_unverified_claims(...)
+
+  - id: 8200.python.jwt-none-algorithm
+    message: >-
+      The JWT `none` algorithm is used or accepted. A token with `alg: none`
+      has no signature, so anyone can forge a token for any user or role.
+      Remove `none` and pin the algorithm you actually sign with, for example
+      `algorithms=["HS256"]`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: jwt.decode(..., algorithms=[..., "none", ...], ...)
+      - pattern: jwt.decode(..., algorithms=[..., "None", ...], ...)
+      - pattern: jwt.encode(..., algorithm="none", ...)
+      - pattern: jwt.encode(..., algorithm=None, ...)
+
+  - id: 8200.python.jwt-decode-missing-algorithms
+    message: >-
+      `jwt.decode` is called without an `algorithms` list. Without a pinned
+      list the library (older PyJWT, python-jose) trusts the `alg` header
+      chosen by the token's sender, which enables algorithm-confusion
+      attacks such as signing with the RSA public key as an HMAC secret, or
+      `alg: none`. Always pass the expected algorithm:
+      `jwt.decode(token, key, algorithms=["HS256"])`.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: jwt.decode(...)
+      - pattern-not: jwt.decode(..., algorithms=$ALGS, ...)
+      - pattern-not: jwt.decode($TOKEN, $KEY, $ALGS, ...)
+      - pattern-not: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern-not: jwt.decode(..., verify=False, ...)
+
+  - id: 8200.python.jwt-hardcoded-secret
+    message: >-
+      A JWT is signed or verified with a secret written directly in the
+      source code. Anyone who can read the repository can mint valid tokens
+      for any account, and the key cannot be rotated without a deploy. Load
+      the secret from an environment variable or secret manager, use a long
+      random value, and rotate the exposed one.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: jwt.encode($PAYLOAD, "$SECRET", ...)
+          - pattern: jwt.decode($TOKEN, "$SECRET", ...)
+          - pattern: jwt.encode($PAYLOAD, key="$SECRET", ...)
+          - pattern: jwt.decode($TOKEN, key="$SECRET", ...)
+      - metavariable-regex:
+          metavariable: $SECRET
+          regex: ^(?!-----BEGIN PUBLIC KEY).+
+
+  - id: 8200.python.weak-password-hash
+    message: >-
+      A password is hashed with MD5 or SHA-1 (or Django is configured with an
+      MD5/SHA-1 password hasher). These are fast, usually unsalted hashes: if
+      the database leaks, most passwords are recovered in minutes. Use a
+      slow, salted password hash: argon2, bcrypt or scrypt
+      (`argon2.PasswordHasher().hash(password)`, Django's default PBKDF2 or
+      Argon2 hashers, `werkzeug.security.generate_password_hash`).
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-916: Use of Password Hash With Insufficient Computational Effort"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: hashlib.md5($PW, ...)
+              - pattern: hashlib.sha1($PW, ...)
+              - pattern: hashlib.new("md5", $PW, ...)
+              - pattern: hashlib.new("sha1", $PW, ...)
+          - metavariable-regex:
+              metavariable: $PW
+              regex: (?i).*(?:passw|pwd|passphrase)
+      - patterns:
+          - pattern: PASSWORD_HASHERS = [..., "$HASHER", ...]
+          - metavariable-regex:
+              metavariable: $HASHER
+              regex: .*\.(?:MD5|SHA1|UnsaltedMD5|UnsaltedSHA1|Crypt)PasswordHasher$
+
+  - id: 8200.python.insecure-random-security-token
+    message: >-
+      The `random` module is used to create a value that looks like a secret
+      (token, password, OTP, session id, API key, salt). `random` is a
+      Mersenne Twister: after observing some outputs an attacker can predict
+      the rest and guess reset tokens or codes. Use the `secrets` module
+      (`secrets.token_urlsafe(32)`, `secrets.choice`, `secrets.randbelow`).
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-338: Use of Cryptographically Weak PRNG"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: random.$FN(...)
+      - metavariable-regex:
+          metavariable: $FN
+          regex: ^(?:random|randint|choice|choices|randrange|getrandbits|sample|uniform|randbytes)$
+      - pattern-either:
+          - pattern-inside: $NAME = <... random.$FN(...) ...>
+          - pattern-inside: |
+              def $NAME(...):
+                  ...
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i).*(?:token|secret|passw|otp|nonce|salt|session_?id|api_?key|csrf|reset_?code|verification_?code|auth_?code|invite_?code)
+
+  - id: 8200.python.cipher-ecb-mode
+    message: >-
+      A block cipher is used in ECB mode. ECB encrypts identical plaintext
+      blocks to identical ciphertext blocks, which leaks patterns in the data
+      and allows blocks to be replayed or reordered undetected. Use an
+      authenticated mode such as AES-GCM (`AES.new(key, AES.MODE_GCM)` or
+      `cryptography`'s `AESGCM`/`Fernet`) with a fresh nonce per message.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: $CIPHER.new($KEY, $CIPHER.MODE_ECB, ...)
+      - pattern: $CIPHER.new($KEY, mode=$CIPHER.MODE_ECB, ...)
+      - pattern: cryptography.hazmat.primitives.ciphers.modes.ECB(...)
+      - pattern: modes.ECB(...)
+
+  - id: 8200.python.cipher-static-iv
+    message: >-
+      The cipher is created with a fixed IV/nonce (a bytes literal). Reusing
+      an IV with the same key reveals relationships between messages, and
+      for GCM/CTR it destroys confidentiality and integrity. Generate a new
+      IV per message with `os.urandom(16)` / `secrets.token_bytes(12)` and
+      store it next to the ciphertext.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-329: Generation of Predictable IV with CBC Mode"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: $CIPHER.new($KEY, $MODE, b"...", ...)
+      - pattern: $CIPHER.new($KEY, $MODE, "...", ...)
+      - pattern: $CIPHER.new($KEY, $MODE, iv=b"...", ...)
+      - pattern: $CIPHER.new($KEY, $MODE, IV=b"...", ...)
+      - pattern: $CIPHER.new($KEY, $MODE, nonce=b"...", ...)
+      - pattern: $CIPHER.new($KEY, $MODE, b"..." * $N, ...)
+      - pattern: $CIPHER.new($KEY, $MODE, iv=b"..." * $N, ...)
+      - pattern: modes.$M(b"...", ...)
+      - pattern: modes.$M(b"..." * $N, ...)
+      - pattern: cryptography.hazmat.primitives.ciphers.modes.$M(b"...", ...)
+
+  - id: 8200.python.tls-verification-disabled
+    message: >-
+      TLS certificate verification is turned off (`verify=False`, an
+      unverified SSL context, `CERT_NONE` or `check_hostname = False`).
+      Anyone on the network path can impersonate the remote server and read
+      or modify the traffic, including credentials and API keys. Remove the
+      override; if the server uses a private CA, pass its certificate with
+      `verify="/path/ca.pem"` or `ssl.create_default_context(cafile=...)`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-295: Improper Certificate Validation"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - patterns:
+          - pattern: $FN(..., verify=False, ...)
+          - pattern-not: jwt.decode(...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: ssl._create_default_https_context = ssl._create_unverified_context
+      - pattern: $CTX.verify_mode = ssl.CERT_NONE
+      - pattern: $CTX.check_hostname = False
+      - pattern: $FN(..., cert_reqs=ssl.CERT_NONE, ...)
+      - pattern: $FN(..., cert_reqs="CERT_NONE", ...)
+      - pattern: $SESSION.verify = False

@@ -1,0 +1,509 @@
+# Taint rules: Flask / Django request input flowing into a dangerous sink.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.python.sql-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data flows into the text of a SQL statement. An attacker
+      can change the query (dump any table, bypass a login, modify data) by
+      sending SQL syntax in the parameter. Keep the SQL text constant and
+      pass values separately: `cursor.execute("... WHERE id = %s", (user_id,))`,
+      Django ORM filters, or SQLAlchemy bound parameters (`text("... :id")`).
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+          - pattern: bool(...)
+          - pattern: uuid.UUID(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $CUR.execute($SQL, ...)
+              - pattern: $CUR.executemany($SQL, ...)
+              - pattern: $CUR.executescript($SQL)
+              - pattern: $MANAGER.raw($SQL, ...)
+              - pattern: sqlalchemy.text($SQL)
+              - pattern: text($SQL)
+              - pattern: RawSQL($SQL, ...)
+              - pattern: $QS.extra(..., where=[..., $SQL, ...], ...)
+              - pattern: '$QS.extra(..., select={..., $K: $SQL, ...}, ...)'
+              - pattern: pandas.read_sql($SQL, ...)
+              - pattern: pandas.read_sql_query($SQL, ...)
+          - focus-metavariable: $SQL
+
+  - id: 8200.python.command-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data is used to build a shell command. Shell
+      metacharacters in the parameter (`;`, `|`, `$(...)`, backticks) let an
+      attacker run any command on the server. Pass a list of arguments
+      without a shell (`subprocess.run(["convert", name], shell=False)`) and
+      validate the value against an allow-list.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+          - pattern: shlex.quote(...)
+          - pattern: pipes.quote(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: os.system($CMD)
+              - pattern: os.popen($CMD, ...)
+              - pattern: subprocess.$FN($CMD, ..., shell=True, ...)
+              - pattern: subprocess.getoutput($CMD)
+              - pattern: subprocess.getstatusoutput($CMD)
+              - pattern: commands.getoutput($CMD)
+              - pattern: asyncio.create_subprocess_shell($CMD, ...)
+          - focus-metavariable: $CMD
+
+  - id: 8200.python.code-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data is passed to `eval`, `exec` or `compile`. The value
+      is run as Python code, so an attacker gets full remote code execution
+      in the web process (read secrets, open a shell). Remove the dynamic
+      evaluation; parse data with `json.loads` or `ast.literal_eval`, and map
+      user choices to functions through a fixed dictionary.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-95: Eval Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: eval($CODE, ...)
+              - pattern: exec($CODE, ...)
+              - pattern: compile($CODE, ...)
+              - pattern: __import__($CODE, ...)
+              - pattern: importlib.import_module($CODE, ...)
+          - focus-metavariable: $CODE
+
+  - id: 8200.python.insecure-deserialization-request-input
+    mode: taint
+    message: >-
+      HTTP request data is deserialized with pickle, marshal, jsonpickle or
+      an unsafe YAML loader. These formats can describe arbitrary objects and
+      function calls, so a crafted payload executes code on the server as
+      soon as it is loaded. Accept JSON only (`json.loads`), or
+      `yaml.safe_load` for YAML.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: pickle.loads($DATA, ...)
+              - pattern: pickle.load($DATA, ...)
+              - pattern: cPickle.loads($DATA, ...)
+              - pattern: dill.loads($DATA, ...)
+              - pattern: marshal.loads($DATA, ...)
+              - pattern: jsonpickle.decode($DATA, ...)
+              - pattern: yaml.unsafe_load($DATA)
+              - pattern: yaml.load($DATA, ...)
+          - pattern-not: yaml.load($DATA, Loader=yaml.SafeLoader)
+          - pattern-not: yaml.load($DATA, Loader=yaml.CSafeLoader)
+          - pattern-not: yaml.load($DATA, yaml.SafeLoader)
+          - focus-metavariable: $DATA
+
+  - id: 8200.python.template-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data becomes part of a template's source code
+      (`render_template_string`, `jinja2.Template`, `Environment.from_string`).
+      Template syntax sent by the attacker, such as `{{ config }}` or a
+      payload that walks `__class__.__mro__`, is executed on the server
+      (server-side template injection, usually full remote code execution).
+      Keep the template text constant and pass user data only as template
+      variables: `render_template_string("Hello {{ name }}", name=name)`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-1336: Improper Neutralization of Special Elements Used in a Template Engine"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: flask.render_template_string($TPL, ...)
+              - pattern: render_template_string($TPL, ...)
+              - pattern: jinja2.Template($TPL, ...)
+              - pattern: $ENV.from_string($TPL, ...)
+              - pattern: django.template.Template($TPL, ...)
+              - pattern: mako.template.Template($TPL, ...)
+          - focus-metavariable: $TPL
+
+  - id: 8200.python.xss-request-input
+    mode: taint
+    message: >-
+      HTTP request data is marked as safe HTML (`mark_safe`, `Markup`) or
+      written directly into an HTML response without escaping. A crafted
+      link makes the victim's browser run the attacker's script in your
+      site's origin (session theft, actions as the user). Let the template
+      engine auto-escape the value, or escape it with `html.escape` /
+      `django.utils.html.escape` / `format_html` before output.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+          - pattern: html.escape(...)
+          - pattern: escape(...)
+          - pattern: conditional_escape(...)
+          - pattern: markupsafe.escape(...)
+          - pattern: flask.escape(...)
+          - pattern: django.utils.html.escape(...)
+          - pattern: bleach.clean(...)
+          - pattern: json.dumps(...)
+          - pattern: urllib.parse.quote(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: mark_safe($HTML)
+              - pattern: django.utils.safestring.mark_safe($HTML)
+              - pattern: Markup($HTML)
+              - pattern: markupsafe.Markup($HTML)
+              - pattern: flask.Markup($HTML)
+              - pattern: HttpResponse($HTML, ...)
+              - pattern: django.http.HttpResponse($HTML, ...)
+              - pattern: flask.make_response($HTML, ...)
+              - pattern: make_response($HTML, ...)
+          - pattern-not: HttpResponse($HTML, ..., content_type="=~/^(application|text\/plain)/", ...)
+          - pattern-not: django.http.HttpResponse($HTML, ..., content_type="=~/^(application|text\/plain)/", ...)
+          - focus-metavariable: $HTML
+
+  - id: 8200.python.ssrf-request-input
+    mode: taint
+    message: >-
+      The URL of a server-side HTTP request is controlled by request input
+      (server-side request forgery). An attacker can make the server call
+      internal services that are not reachable from the internet, such as
+      the cloud metadata endpoint (169.254.169.254), admin panels or
+      databases, and read the answer. Do not accept full URLs from clients;
+      build the URL from a fixed origin, or validate the host against an
+      allow-list and block private address ranges.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-918: Server-Side Request Forgery"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: urllib.parse.quote(...)
+          - pattern: urllib.parse.quote_plus(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.$METHOD($URL, ...)
+              - pattern: requests.request($M, $URL, ...)
+              - pattern: httpx.$METHOD($URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: urllib.request.Request($URL, ...)
+              - pattern: urllib.request.urlretrieve($URL, ...)
+              - pattern: urllib2.urlopen($URL, ...)
+              - pattern: urllib3.PoolManager().request($M, $URL, ...)
+              - pattern: aiohttp.ClientSession().get($URL, ...)
+          # a literal scheme+host prefix means only the path is user-controlled
+          - metavariable-regex:
+              metavariable: $URL
+              regex: ^(?!f?["']https?://[\w.:-]+[/?])
+          - focus-metavariable: $URL
+
+  - id: 8200.python.path-traversal-request-input
+    mode: taint
+    message: >-
+      A file path is built from HTTP request data. With `../` sequences (or
+      an absolute path, which `os.path.join` accepts) an attacker can read,
+      overwrite or delete files outside the intended folder, for example
+      `.env`, source code or SSH keys. Use `werkzeug.utils.secure_filename`
+      or `os.path.basename` on the user value, or serve files with
+      `send_from_directory`, and verify the resolved path stays inside the
+      base directory.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-22: Path Traversal"
+      owasp: "A01:2021 - Broken Access Control"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: os.path.basename(...)
+          - pattern: secure_filename(...)
+          - pattern: werkzeug.utils.secure_filename(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: open($PATH, ...)
+              - pattern: io.open($PATH, ...)
+              - pattern: flask.send_file($PATH, ...)
+              - pattern: send_file($PATH, ...)
+              - pattern: os.remove($PATH)
+              - pattern: os.unlink($PATH)
+              - pattern: os.listdir($PATH)
+              - pattern: shutil.rmtree($PATH, ...)
+              - pattern: pathlib.Path($PATH)
+              - pattern: django.http.FileResponse(open($PATH, ...), ...)
+          - focus-metavariable: $PATH
+
+  - id: 8200.python.open-redirect-request-input
+    mode: taint
+    message: >-
+      The redirect target comes from HTTP request data. An attacker can send
+      victims a link to your real domain that forwards them to a phishing
+      site, and in login flows can capture tokens. Redirect only to
+      `url_for(...)`/`reverse(...)` results or relative paths, or validate
+      the target with `url_has_allowed_host_and_scheme` (Django) / an
+      allow-list of hosts.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-601: Open Redirect"
+      owasp: "A01:2021 - Broken Access Control"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: url_for(...)
+          - pattern: flask.url_for(...)
+          - pattern: reverse(...)
+          - pattern: django.urls.reverse(...)
+          - pattern: urllib.parse.quote(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: flask.redirect($URL, ...)
+              - pattern: redirect($URL, ...)
+              - pattern: django.shortcuts.redirect($URL, ...)
+              - pattern: HttpResponseRedirect($URL, ...)
+              - pattern: django.http.HttpResponseRedirect($URL, ...)
+              - pattern: HttpResponsePermanentRedirect($URL, ...)
+          # a literal "/path" or "https://host/" prefix keeps the host fixed
+          - metavariable-regex:
+              metavariable: $URL
+              regex: ^(?!f?["'](?:/[^/\\{"'%]|https?://[\w.:-]+[/?]))
+          - focus-metavariable: $URL
+
+  - id: 8200.python.ldap-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data is placed in an LDAP search filter or DN without
+      escaping. Characters such as `*`, `(`, `)` and `|` let an attacker
+      rewrite the filter, for example to log in without a password or to
+      list every directory entry. Escape values with
+      `ldap.filter.escape_filter_chars` (python-ldap) or
+      `ldap3.utils.conv.escape_filter_chars` before building the filter.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-90: LDAP Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: escape_filter_chars(...)
+          - pattern: ldap.filter.escape_filter_chars(...)
+          - pattern: ldap3.utils.conv.escape_filter_chars(...)
+          - pattern: ldap.dn.escape_dn_chars(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $CONN.search_s($BASE, $SCOPE, $FILTER, ...)
+              - pattern: $CONN.search_ext_s($BASE, $SCOPE, $FILTER, ...)
+              - pattern: $CONN.search_st($BASE, $SCOPE, $FILTER, ...)
+              - pattern: $CONN.search_s($FILTER, ...)
+              - pattern: $CONN.search(..., search_filter=$FILTER, ...)
+          - focus-metavariable: $FILTER
+
+  - id: 8200.python.xpath-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data is concatenated into an XPath expression. Quote and
+      operator characters let an attacker change the expression and read
+      nodes they should not see, or bypass a check that is done in XPath
+      (for example a login lookup in an XML file). Pass values as XPath
+      variables instead: `tree.xpath("//user[@name=$name]", name=value)`.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-643: XPath Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - pattern: $REQ.get_json(...)
+              - pattern: $REQ.get_data(...)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:request|req|self\.request)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(?:args|form|json|values|data|cookies|headers|files|view_args|GET|POST|COOKIES|body|META|query_params|FILES)$
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $TREE.xpath($EXPR, ...)
+              - pattern: lxml.etree.XPath($EXPR, ...)
+              - pattern: etree.XPath($EXPR, ...)
+          - focus-metavariable: $EXPR

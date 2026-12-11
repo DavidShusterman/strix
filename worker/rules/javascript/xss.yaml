@@ -1,0 +1,93 @@
+# Browser-side HTML injection sinks. Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.javascript.dom-html-sink-dynamic
+    message: >-
+      A non-constant value is assigned to `innerHTML`/`outerHTML` or passed to
+      `insertAdjacentHTML`. The browser parses it as markup, so if the value
+      contains user-controlled text (URL parameters, API data, form fields)
+      an attacker can inject script and act as the victim (DOM XSS). Use
+      `textContent` for text, build nodes with `createElement`, or sanitise
+      the HTML with DOMPurify first.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $HTML
+          - pattern: $EL.outerHTML = $HTML
+          - pattern: $EL.innerHTML += $HTML
+          - pattern: $EL.insertAdjacentHTML($POS, $HTML)
+      - pattern-not: $EL.innerHTML = "..."
+      - pattern-not: $EL.outerHTML = "..."
+      - pattern-not: $EL.innerHTML += "..."
+      - pattern-not: $EL.insertAdjacentHTML($POS, "...")
+      - metavariable-pattern:
+          metavariable: $HTML
+          patterns:
+            - pattern-not: DOMPurify.sanitize(...)
+            - pattern-not: $LIB.sanitize(...)
+            - pattern-not: sanitizeHtml(...)
+            - pattern-not: sanitize(...)
+            - pattern-not: escapeHtml(...)
+            - pattern-not-regex: ^`[^$]*`$
+
+  - id: 8200.javascript.document-write-dynamic
+    message: >-
+      `document.write`/`document.writeln` is called with a non-constant
+      value. The string is parsed as HTML, so any user-controlled part (for
+      example `location.hash` or a query parameter) can inject script into
+      the page (DOM XSS). Create elements with the DOM API and set
+      `textContent` instead.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: document.write($HTML)
+          - pattern: document.writeln($HTML)
+      - pattern-not: document.write("...")
+      - pattern-not: document.writeln("...")
+      - metavariable-pattern:
+          metavariable: $HTML
+          patterns:
+            - pattern-not-regex: ^`[^$]*`$
+
+  - id: 8200.javascript.react-dangerouslysetinnerhtml-dynamic
+    message: >-
+      `dangerouslySetInnerHTML` receives a non-constant value that is not
+      visibly sanitised. React does not escape this HTML, so if it contains
+      user-supplied or third-party content (CMS text, comments, markdown
+      output, API responses) an attacker can run script in your users'
+      sessions (stored or reflected XSS). Render the content as normal JSX
+      text, or pass it through DOMPurify (`DOMPurify.sanitize(html)`) first.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: "<$TAG ... dangerouslySetInnerHTML={{__html: $HTML}} ... />"
+          - pattern: "<$TAG ... dangerouslySetInnerHTML={{__html: $HTML}} ...>...</$TAG>"
+          - patterns:
+              - pattern: "({..., dangerouslySetInnerHTML: {__html: $HTML}, ...})"
+      - metavariable-pattern:
+          metavariable: $HTML
+          patterns:
+            - pattern-not: "\"...\""
+            - pattern-not: DOMPurify.sanitize(...)
+            - pattern-not: $LIB.sanitize(...)
+            - pattern-not: sanitizeHtml(...)
+            - pattern-not: sanitize(...)
+            - pattern-not: JSON.stringify(...)
+            - pattern-not-regex: ^`[^$]*`$

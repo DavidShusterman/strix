@@ -1,0 +1,157 @@
+# Structural injection rules for PHP, WordPress and Laravel (no request
+# source required). Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.php.wpdb-unprepared-query
+    message: >-
+      A `$wpdb` query is built by putting PHP variables directly into the
+      SQL string instead of going through `$wpdb->prepare()`. If any of
+      those variables can be influenced by a visitor (shortcode attribute,
+      AJAX parameter, form field, REST argument), this is SQL injection:
+      the attacker can read the whole WordPress database, including
+      password hashes. Write the query with placeholders:
+      `$wpdb->get_results($wpdb->prepare("... WHERE id = %d AND name = %s", $id, $name))`.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $wpdb->query($SQL, ...)
+          - pattern: $wpdb->get_results($SQL, ...)
+          - pattern: $wpdb->get_var($SQL, ...)
+          - pattern: $wpdb->get_row($SQL, ...)
+          - pattern: $wpdb->get_col($SQL, ...)
+      # a quoted SQL fragment plus a PHP variable that is not $wpdb->... or a
+      # table-name variable, and no visible integer cast / escaping
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: (?s)^(?!\$wpdb->prepare)(?!.*\b(?:intval|absint|esc_sql)\s*\()(?=.*["']).*\$(?!wpdb\b)(?!\w*(?:table|tbl|prefix))[A-Za-z_]\w*
+
+  - id: 8200.php.laravel-raw-sql-interpolation
+    message: >-
+      A raw SQL fragment passed to Laravel (`DB::select`, `DB::statement`,
+      `DB::raw`, `whereRaw`, `selectRaw`, `orderByRaw`, ...) contains a PHP
+      variable. Raw methods bypass the query builder's parameter binding,
+      so a user-influenced variable allows SQL injection. Use `?`
+      placeholders with the bindings array:
+      `->whereRaw('price > ?', [$min])` / `DB::select('... where id = ?', [$id])`.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: DB::select($SQL, ...)
+          - pattern: DB::statement($SQL, ...)
+          - pattern: DB::unprepared($SQL)
+          - pattern: DB::insert($SQL, ...)
+          - pattern: DB::update($SQL, ...)
+          - pattern: DB::delete($SQL, ...)
+          - pattern: DB::raw($SQL)
+          - pattern: $QUERY->whereRaw($SQL, ...)
+          - pattern: $QUERY->orWhereRaw($SQL, ...)
+          - pattern: $QUERY->selectRaw($SQL, ...)
+          - pattern: $QUERY->orderByRaw($SQL, ...)
+          - pattern: $QUERY->havingRaw($SQL, ...)
+          - pattern: $QUERY->groupByRaw($SQL, ...)
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: (?s)^(?!.*\b(?:intval)\s*\()(?=.*["']).*\$[A-Za-z_]\w*
+
+  - id: 8200.php.shell-command-dynamic
+    message: >-
+      A shell command containing PHP variables is run with `exec`,
+      `system`, `passthru`, `shell_exec`, `popen` or `proc_open`, and no
+      `escapeshellarg()` is visible. If any of the variables can be
+      influenced by a user, shell metacharacters let them run arbitrary
+      commands on the server. Wrap every variable argument in
+      `escapeshellarg()` or use a native PHP function instead of the shell.
+    severity: WARNING
+    languages: [php]
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: low
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: exec($CMD, ...)
+          - pattern: system($CMD, ...)
+          - pattern: passthru($CMD, ...)
+          - pattern: shell_exec($CMD)
+          - pattern: popen($CMD, ...)
+          - pattern: proc_open($CMD, ...)
+      - metavariable-regex:
+          metavariable: $CMD
+          regex: (?s)^(?!.*escapeshell(?:arg|cmd)\s*\()(?=.*["']).*\$[A-Za-z_]\w*
+
+  - id: 8200.php.eval-dynamic-code
+    message: >-
+      `eval()` runs a string that is not a constant. If any part of it can
+      be influenced by a user this is remote code execution; `eval` of
+      decoded or decompressed data (`base64_decode`, `gzinflate`,
+      `str_rot13`) is also the usual signature of a planted backdoor.
+      Remove the `eval` and replace it with normal code or a fixed lookup
+      of allowed operations.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-95: Eval Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: eval($CODE)
+      - metavariable-regex:
+          metavariable: $CODE
+          regex: (?s).*(?:\$[A-Za-z_]|\b[a-z_0-9]+\s*\()
+
+  - id: 8200.php.preg-replace-eval-modifier
+    message: >-
+      `preg_replace` is used with the `/e` modifier, which evaluates the
+      replacement string as PHP code for every match. Matched text taken
+      from user input is then executed on the server (remote code
+      execution). The modifier was removed in PHP 7; use
+      `preg_replace_callback` with a closure instead.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-95: Eval Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    patterns:
+      - pattern: preg_replace($REGEX, ...)
+      - metavariable-regex:
+          metavariable: $REGEX
+          regex: (?s)^["']([^\w\s\\]).*\1[a-zA-Z]*e[a-zA-Z]*["']$
+
+  - id: 8200.php.xxe-libxml-noent
+    message: >-
+      XML is parsed with `LIBXML_NOENT` (or the entity loader is explicitly
+      enabled), which makes libxml substitute external entities. A crafted
+      XML document can then read local files (`/etc/passwd`,
+      `wp-config.php`) or make the server send requests to internal hosts
+      (XXE). Remove the `LIBXML_NOENT` flag; external entities are off by
+      default in PHP 8.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-611: Improper Restriction of XML External Entity Reference"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: simplexml_load_string(..., <... LIBXML_NOENT ...>, ...)
+      - pattern: simplexml_load_file(..., <... LIBXML_NOENT ...>, ...)
+      - pattern: $DOC->loadXML(..., <... LIBXML_NOENT ...>, ...)
+      - pattern: $DOC->load(..., <... LIBXML_NOENT ...>, ...)
+      - pattern: $DOC->loadHTML(..., <... LIBXML_NOENT ...>, ...)
+      - pattern: new SimpleXMLElement(..., <... LIBXML_NOENT ...>, ...)
+      - pattern: libxml_disable_entity_loader(false)

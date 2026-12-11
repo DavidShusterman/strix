@@ -1,0 +1,21 @@
+# Laravel Blade templates that print request data without escaping.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.php.blade-unescaped-request-data
+    message: >-
+      A Blade template prints request data inside `{!! ... !!}`, which
+      outputs raw HTML without escaping. A crafted link or form field
+      (including re-displayed `old()` input) runs the attacker's script in
+      the victim's browser (XSS). Use the escaping form `{{ ... }}`
+      instead.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.blade.php"
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-regex: '\{!!(?:(?!!!\}).)*?(\$_(GET|POST|REQUEST|COOKIE)\b|\brequest\s*\(|\$request->|\bRequest::|\bInput::|\bold\s*\()(?:(?!!!\}).)*?!!\}'

@@ -1,0 +1,138 @@
+# Dockerfile weaknesses. Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.dockerfile.container-runs-as-root
+    message: >-
+      The image starts its process as root: there is no `USER` instruction
+      before `CMD`/`ENTRYPOINT`, or the last `USER` is root. If the
+      application is compromised (for example through a web vulnerability)
+      the attacker is root inside the container, which makes container
+      escapes and tampering with mounted volumes far easier. Create an
+      unprivileged user and switch to it before the start command:
+      `RUN adduser -D app` then `USER app`.
+    severity: WARNING
+    languages: [dockerfile]
+    metadata:
+      cwe: "CWE-250: Execution with Unnecessary Privileges"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: CMD ...
+              - pattern: ENTRYPOINT ...
+          - pattern-not-inside: |
+              USER $ANYUSER
+              ...
+      - patterns:
+          - pattern-either:
+              - pattern: USER root
+              - pattern: USER 0
+              - pattern: USER root:$GROUP
+              - pattern: USER 0:$GROUP
+          # ... unless a later USER switches to a non-root account
+          - pattern-not-inside:
+              patterns:
+                - pattern: |
+                    USER $FIRST
+                    ...
+                    USER $LATER
+                - metavariable-regex:
+                    metavariable: $LATER
+                    regex: ^(?!(?:root|0)(?::.*)?$).+
+
+  - id: 8200.dockerfile.curl-pipe-shell
+    message: >-
+      The build downloads a script with `curl`/`wget` and pipes it
+      straight into a shell. Whatever the remote server returns at build
+      time runs as root in your image, with no version pin or checksum: if
+      that site or the connection is compromised, so is every image you
+      build and deploy (supply-chain attack). Download a pinned version,
+      verify its checksum or signature, then run it; or install from a
+      package manager.
+    severity: WARNING
+    languages: [dockerfile]
+    metadata:
+      cwe: "CWE-494: Download of Code Without Integrity Check"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern-regex: '(?i)\b(?:curl|wget)\b(?:[^|\n\\]|\\\r?\n|\\.)*\|\s*(?:sudo\s+)?(?:\S*/)?(?:ba|z|k|da)?sh\b'
+      - pattern-regex: '(?i)\b(?:ba|z)?sh\s+(?:-c\s+)?["'']?(?:<\(|\$\()\s*(?:curl|wget)\b'
+
+  - id: 8200.dockerfile.add-remote-url
+    message: >-
+      `ADD` fetches a file from a URL at build time without any integrity
+      check. If the remote file changes or the host is compromised, the
+      new content is silently baked into the image (supply-chain risk).
+      Use `ADD --checksum=sha256:... <url>` or download with `curl` in a
+      `RUN` step and verify a pinned SHA-256 before using the file.
+    severity: WARNING
+    languages: [dockerfile]
+    metadata:
+      cwe: "CWE-494: Download of Code Without Integrity Check"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: high
+      category: security
+    pattern-regex: '(?im)^[ \t]*ADD[ \t]+(?!(?:--\S+[ \t]+)*--checksum=)(?:--\S+[ \t]+)*https?://\S+'
+
+  - id: 8200.dockerfile.secret-in-env-or-arg
+    message: >-
+      A password, secret, token or key is given a literal value in an
+      `ENV` or `ARG` instruction. The value is stored in the image
+      metadata and layer history: anyone who can pull the image (or run
+      `docker history` / `docker inspect`) can read it, even if a later
+      layer unsets it. Pass secrets at runtime (environment, orchestrator
+      secrets) or at build time with `RUN --mount=type=secret`, and rotate
+      the exposed value.
+    severity: ERROR
+    languages: [dockerfile]
+    metadata:
+      cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    pattern-regex: '(?im)^[ \t]*(?:ENV|ARG)[ \t]+(?:\S+=\S+[ \t]+)*[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS)(?:(?!_FILE|_PATH|_DIR)[A-Z0-9_])*(?:=|[ \t]+)["'']?(?!["'']?[ \t]*(?:\\|$))(?!\$)[^\s"''$]{4,}'
+
+  - id: 8200.dockerfile.copy-secret-file
+    message: >-
+      A file that normally holds credentials (`.env`, an SSH private key,
+      `.npmrc`, `.pypirc`, `.netrc`, cloud credentials, a `.pem`/`.key`
+      file) is copied into the image. It stays in the image layers even if
+      deleted in a later step, so everyone who can pull the image gets the
+      secret. Add these files to `.dockerignore`, provide runtime secrets
+      through the environment, and use `RUN --mount=type=secret` or
+      `--mount=type=ssh` for build-time credentials.
+    severity: ERROR
+    languages: [dockerfile]
+    metadata:
+      cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    pattern-regex: '(?im)^[ \t]*(?:COPY|ADD)[ \t]+(?:--\S+[ \t]+)*(?:\S+[ \t]+)*?(?:\S*/)?(?:\.env(?:\.(?!example|sample|template|dist)[\w-]+)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.npmrc|\.pypirc|\.netrc|credentials\.json|service[-_]?account[\w-]*\.json|[\w.-]+\.pem|[\w.-]+\.key|\.aws/?(?:credentials)?|\.ssh/?)[ \t]+\S+[ \t]*$'
+
+  - id: 8200.dockerfile.insecure-download
+    message: >-
+      A build step turns off TLS or signature checks for a download
+      (`curl -k`/`--insecure`, `wget --no-check-certificate`,
+      `npm config set strict-ssl false`, `pip --trusted-host`,
+      `apt-get --allow-unauthenticated`, git `http.sslVerify false`).
+      Anyone able to intercept the build's network traffic can replace the
+      downloaded code and backdoor the image. Remove the flag and fix the
+      certificate or repository key problem instead.
+    severity: WARNING
+    languages: [dockerfile]
+    metadata:
+      cwe: "CWE-295: Improper Certificate Validation"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern-regex: '(?i)\bcurl\b[^\n|;&]*\s(?:-[a-zA-Z]*k[a-zA-Z]*|--insecure)\b'
+      - pattern-regex: '(?i)\bwget\b[^\n|;&]*--no-check-certificate\b'
+      - pattern-regex: '(?i)\bnpm\s+config\s+set\s+strict-ssl\s+false\b'
+      - pattern-regex: '(?i)\bpip3?\b[^\n|;&]*--trusted-host\b'
+      - pattern-regex: '(?i)\bapt(?:-get)?\b[^\n|;&]*--(?:allow-unauthenticated|force-yes)\b'
+      - pattern-regex: '(?i)\bgit\s+config\b[^\n|;&]*http\.sslVerify\s+false\b'

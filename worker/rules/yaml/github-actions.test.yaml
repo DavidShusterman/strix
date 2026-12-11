@@ -1,0 +1,72 @@
+name: pr-checks
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+  issues:
+    types: [opened]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # ruleid: 8200.yaml.github-actions-pull-request-target-checkout
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: second checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # ruleid: 8200.yaml.github-actions-pull-request-target-checkout
+          ref: ${{ github.head_ref }}
+      - uses: actions/checkout@v4
+        with:
+          # ok: 8200.yaml.github-actions-pull-request-target-checkout
+          ref: main
+      # ok: 8200.yaml.github-actions-pull-request-target-checkout
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # ruleid: 8200.yaml.github-actions-script-injection
+      - run: echo "New issue ${{ github.event.issue.title }}"
+      - name: multi-line script
+        # ruleid: 8200.yaml.github-actions-script-injection
+        run: |
+          echo "checking branch"
+          git checkout ${{ github.head_ref }}
+      - uses: actions/github-script@v7
+        with:
+          # ruleid: 8200.yaml.github-actions-script-injection
+          script: |
+            const body = "${{ github.event.comment.body }}";
+            console.log(body);
+      - name: safe, passed through env
+        env:
+          TITLE: ${{ github.event.issue.title }}
+        # ok: 8200.yaml.github-actions-script-injection
+        run: echo "New issue $TITLE"
+      # ok: 8200.yaml.github-actions-script-injection
+      - run: echo "sha ${{ github.sha }} on ${{ runner.os }}"
+      # ok: 8200.yaml.github-actions-script-injection
+      - run: npm ci && npm test
+      # ok: 8200.yaml.github-actions-script-injection
+      - run: echo "PR number ${{ github.event.pull_request.number }}"
+---
+# second workflow document: same checkout, but the unprivileged pull_request trigger
+name: ci
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # ok: 8200.yaml.github-actions-pull-request-target-checkout
+          ref: ${{ github.event.pull_request.head.sha }}
+      # ok: 8200.yaml.github-actions-script-injection
+      - run: npm ci && npm test

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+  <body>
+    <!-- ruleid: 8200.python.template-safe-filter-on-request-data -->
+    <h1>Results for {{ request.GET.q|safe }}</h1>
+    <!-- ruleid: 8200.python.template-safe-filter-on-request-data -->
+    <p>Welcome back, {{ request.args.get("name") | safe }}</p>
+    <!-- ok: 8200.python.template-safe-filter-on-request-data -->
+    <h1>Results for {{ request.GET.q }}</h1>
+    <!-- ok: 8200.python.template-safe-filter-on-request-data -->
+    <div>{{ article.body_html|safe }}</div>
+    <!-- ok: 8200.python.template-safe-filter-on-request-data -->
+    <p>{{ request.GET.page|default:"1" }}</p>
+    <!-- the finding is reported on the line that opens the autoescape-off block -->
+    <!-- ruleid: 8200.python.template-safe-filter-on-request-data -->
+    {% autoescape off %}
+    <p>{{ request.POST.comment }}</p>
+    {% endautoescape %}
+    <!-- ok: 8200.python.template-safe-filter-on-request-data -->
+    {% autoescape off %}
+    <p>{{ article.title }}</p>
+    {% endautoescape %}
+    <!-- ok: 8200.python.template-safe-filter-on-request-data -->
+    <p>{{ request.POST.comment }}</p>
+  </body>
+</html>

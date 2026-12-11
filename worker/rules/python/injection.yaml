@@ -1,0 +1,236 @@
+# Structural injection rules for Python (no request source required).
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.python.sql-injection-string-build
+    message: >-
+      A SQL statement is assembled with an f-string, `%` formatting,
+      `.format()` or `+` and then executed. If any inserted value can be
+      influenced by a user, they can rewrite the query (data theft, login
+      bypass, data destruction). Keep the SQL text constant and pass values
+      as bound parameters: `cursor.execute("... WHERE id = %s", (user_id,))`
+      or `text("... WHERE id = :id")` with a parameter dict.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern: $DB.execute($SQL, ...)
+                  - pattern: $DB.executemany($SQL, ...)
+                  - pattern: $DB.executescript($SQL)
+                  - pattern: $DB.raw($SQL, ...)
+                  - pattern: sqlalchemy.text($SQL)
+                  - pattern: text($SQL)
+                  - pattern: RawSQL($SQL, ...)
+                  - pattern: $DB.extra(..., where=[..., $SQL, ...], ...)
+              - metavariable-pattern:
+                  metavariable: $SQL
+                  pattern-either:
+                    - pattern: f"...{$EXPR}..."
+                    - pattern: "\"...\" % $ARGS"
+                    - pattern: "\"...\".format(...)"
+                    - pattern: "\"...\" + $RIGHT"
+                    - pattern: "$LEFT + \"...\""
+          - patterns:
+              - pattern-either:
+                  - pattern: $DB.execute($QUERY, ...)
+                  - pattern: $DB.executemany($QUERY, ...)
+                  - pattern: $DB.raw($QUERY, ...)
+                  - pattern: sqlalchemy.text($QUERY)
+                  - pattern: text($QUERY)
+              - pattern-either:
+                  - pattern-inside: |
+                      $QUERY = f"...{$EXPR}..."
+                      ...
+                  - pattern-inside: |
+                      $QUERY = "..." % $ARGS
+                      ...
+                  - pattern-inside: |
+                      $QUERY = "...".format(...)
+                      ...
+                  - pattern-inside: |
+                      $QUERY = "..." + $RIGHT
+                      ...
+      - pattern-not: $FN("..." + "...", ...)
+      - pattern-not: $DB.$FN("..." + "...", ...)
+
+  - id: 8200.python.subprocess-shell-true-dynamic
+    message: >-
+      A command line that is not a fixed string is run with `shell=True`.
+      The shell interprets metacharacters (`;`, `|`, `&&`, `$(...)`), so if
+      any part of the string can be influenced by a user they can run
+      arbitrary commands on the server. Pass a list of arguments and drop
+      `shell=True`: `subprocess.run(["tar", "-czf", out, src])`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: subprocess.$FN($CMD, ..., shell=True, ...)
+      - pattern-not: subprocess.$FN("...", ..., shell=True, ...)
+      - pattern-not: subprocess.$FN(["...", ...], ..., shell=True, ...)
+
+  - id: 8200.python.os-system-dynamic
+    message: >-
+      `os.system`/`os.popen` runs a command line through the shell and the
+      command here is not a fixed string. If any part of it can be
+      influenced by a user (a filename, a hostname, a form field), shell
+      metacharacters let them run arbitrary commands. Use `subprocess.run`
+      with a list of arguments and no shell.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: os.system($CMD)
+          - pattern: os.popen($CMD, ...)
+          - pattern: subprocess.getoutput($CMD)
+          - pattern: subprocess.getstatusoutput($CMD)
+      - pattern-not: os.system("...")
+      - pattern-not: os.popen("...", ...)
+      - pattern-not: subprocess.getoutput("...")
+      - pattern-not: subprocess.getstatusoutput("...")
+
+  - id: 8200.python.eval-exec-dynamic
+    message: >-
+      `eval`/`exec` is called with a value that is not a fixed string. If any
+      part of that value can be influenced by a user, they can execute
+      arbitrary Python in the application (read secrets, run commands). Use
+      `ast.literal_eval` or `json.loads` for data, and a dictionary of
+      allowed functions for dynamic dispatch.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-95: Eval Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: low
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: eval($CODE, ...)
+          - pattern: exec($CODE, ...)
+      - pattern-not: eval("...", ...)
+      - pattern-not: exec("...", ...)
+      - pattern-not: $OBJ.eval(...)
+      - pattern-not: $OBJ.exec(...)
+
+  - id: 8200.python.pickle-untrusted-deserialization
+    message: >-
+      `pickle` (and `dill`, `shelve`, `marshal`, `jsonpickle`) executes code
+      embedded in the data while loading it. If the bytes come from a
+      request, cookie, upload, cache, queue or any file a user can replace,
+      loading them gives the attacker remote code execution. Use JSON for
+      data exchange; if pickle is unavoidable, sign the data with HMAC and
+      verify before loading.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: low
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: pickle.loads(...)
+          - pattern: pickle.load(...)
+          - pattern: pickle.Unpickler(...)
+          - pattern: cPickle.loads(...)
+          - pattern: cPickle.load(...)
+          - pattern: dill.loads(...)
+          - pattern: dill.load(...)
+          - pattern: marshal.loads(...)
+          - pattern: jsonpickle.decode(...)
+      - pattern-not: pickle.loads("...")
+
+  - id: 8200.python.yaml-unsafe-load
+    message: >-
+      `yaml.load` is used without a safe loader (or `yaml.unsafe_load` /
+      `Loader=yaml.Loader`). The full YAML loader can construct arbitrary
+      Python objects, so a crafted document (`!!python/object/apply:os.system`)
+      runs commands when it is parsed. Use `yaml.safe_load(data)` or
+      `yaml.load(data, Loader=yaml.SafeLoader)`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load($DATA)
+      - pattern: yaml.load(..., Loader=yaml.Loader, ...)
+      - pattern: yaml.load(..., Loader=yaml.UnsafeLoader, ...)
+      - pattern: yaml.load(..., Loader=yaml.CLoader, ...)
+      - pattern: yaml.load($DATA, yaml.Loader)
+      - pattern: yaml.load($DATA, yaml.UnsafeLoader)
+      - pattern: yaml.load_all($DATA)
+      - pattern: yaml.load_all(..., Loader=yaml.Loader, ...)
+
+  - id: 8200.python.render-template-string-dynamic
+    message: >-
+      The template source passed to `render_template_string` /
+      `jinja2.Template` is built with an f-string, `%`, `.format()` or `+`.
+      Any user-influenced part is then interpreted as template code
+      (server-side template injection), which in Jinja2 leads to remote code
+      execution. Keep the template text constant and pass values as
+      variables: `render_template_string("Hi {{ name }}", name=name)`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-1336: Improper Neutralization of Special Elements Used in a Template Engine"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: flask.render_template_string($TPL, ...)
+          - pattern: render_template_string($TPL, ...)
+          - pattern: jinja2.Template($TPL, ...)
+          - pattern: $ENV.from_string($TPL, ...)
+      - metavariable-pattern:
+          metavariable: $TPL
+          pattern-either:
+            - pattern: f"...{$EXPR}..."
+            - pattern: "\"...\" % $ARGS"
+            - pattern: "\"...\".format(...)"
+            - pattern: "\"...\" + $RIGHT"
+            - pattern: "$LEFT + \"...\""
+      - pattern-not: $FN("..." + "...", ...)
+
+  - id: 8200.python.jinja2-autoescape-disabled
+    message: >-
+      A Jinja2 `Environment` is created with autoescaping off (it is off by
+      default when `autoescape` is not given). Every `{{ value }}` is then
+      written into the page as raw HTML, so any user-supplied value rendered
+      by these templates is a cross-site scripting hole. Create the
+      environment with `autoescape=True` or
+      `autoescape=jinja2.select_autoescape()`.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: jinja2.Environment(...)
+          - pattern: jinja2.sandbox.SandboxedEnvironment(...)
+      - pattern-not: jinja2.Environment(..., autoescape=True, ...)
+      - pattern-not: jinja2.Environment(..., autoescape=jinja2.select_autoescape(...), ...)
+      - pattern-not: jinja2.Environment(..., autoescape=select_autoescape(...), ...)
+      - pattern-not: jinja2.sandbox.SandboxedEnvironment(..., autoescape=True, ...)
+      - pattern-not: jinja2.sandbox.SandboxedEnvironment(..., autoescape=jinja2.select_autoescape(...), ...)

@@ -1,0 +1,51 @@
+# Next.js server actions: arguments of exported functions in a "use server"
+# file are sent by the browser and are attacker-controlled.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.javascript.nextjs-server-action-injection
+    mode: taint
+    message: >-
+      An argument of a Next.js server action (an exported async function in a
+      `"use server"` file) reaches a raw SQL string, a shell command or
+      `eval`. Server actions are public HTTP endpoints: anyone can call them
+      with any arguments, not only the values your form sends. This allows
+      SQL injection or remote command execution. Validate the arguments with
+      a schema (zod) and use parameterised queries / `execFile` with an
+      argument array.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-74: Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-inside: |
+              "use server";
+              ...
+          - pattern-either:
+              - pattern-inside: |
+                  export async function $ACTION(..., $ARG, ...) { ... }
+              - pattern-inside: |
+                  export const $ACTION = async (..., $ARG, ...) => { ... }
+          - focus-metavariable: $ARG
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+          - pattern: $SCHEMA.parse(...)
+          - pattern: $SCHEMA.safeParse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($SINK, ...)
+              - pattern: $DB.execute($SINK, ...)
+              - pattern: $DB.raw($SINK, ...)
+              - pattern: $DB.unsafe($SINK, ...)
+              - pattern: $DB.$queryRawUnsafe($SINK, ...)
+              - pattern: $DB.$executeRawUnsafe($SINK, ...)
+              - pattern: exec($SINK, ...)
+              - pattern: execSync($SINK, ...)
+              - pattern: eval($SINK)
+          - focus-metavariable: $SINK

@@ -1,0 +1,173 @@
+# Flask / Django / FastAPI configuration weaknesses.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.python.flask-debug-enabled
+    message: >-
+      The Flask app is started with `debug=True`. Debug mode enables the
+      Werkzeug interactive debugger: anyone who can trigger an error page
+      can run Python on the server through it, and tracebacks leak source
+      code and secrets. It is especially dangerous together with
+      `host="0.0.0.0"`. Never enable debug in deployed code; read it from an
+      environment variable that is off by default and run production behind
+      gunicorn/uwsgi.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-489: Active Debug Code"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: $APP.run(..., debug=True, ...)
+      - pattern: $APP.debug = True
+      - pattern: $APP.config["DEBUG"] = True
+      - pattern: uvicorn.run(..., debug=True, ...)
+
+  - id: 8200.python.django-debug-true
+    message: >-
+      `DEBUG = True` is hard-coded in settings. With debug on, Django shows
+      detailed error pages to every visitor: stack traces, settings, SQL
+      queries and local variables, which exposes internals and sometimes
+      credentials. Set `DEBUG = False` for production and drive it from an
+      environment variable that defaults to off.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-489: Active Debug Code"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: DEBUG = True
+          - pattern: TEMPLATE_DEBUG = True
+          - pattern: DEBUG_PROPAGATE_EXCEPTIONS = True
+      - pattern-not-inside: |
+          def $F(...):
+              ...
+
+  - id: 8200.python.csrf-protection-disabled
+    message: >-
+      CSRF protection is switched off (`@csrf_exempt`, `WTF_CSRF_ENABLED =
+      False`, `csrf.exempt`). For endpoints that rely on a session cookie,
+      any website the logged-in user visits can then submit requests in
+      their name: change the e-mail or password, place orders, delete data.
+      Keep CSRF protection on; exempt only endpoints that authenticate with
+      a non-cookie credential (signed webhook, bearer token) and verify that
+      credential.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-352: Cross-Site Request Forgery"
+      owasp: "A01:2021 - Broken Access Control"
+      confidence: medium
+      category: security
+    pattern-either:
+      - pattern: |
+          @csrf_exempt
+          def $VIEW(...):
+              ...
+      - pattern: |
+          @django.views.decorators.csrf.csrf_exempt
+          def $VIEW(...):
+              ...
+      - pattern: |
+          @method_decorator(csrf_exempt, ...)
+          class $VIEW(...):
+              ...
+      - pattern: |
+          @$CSRF.exempt
+          def $VIEW(...):
+              ...
+      - pattern: csrf_exempt($VIEW)
+      - pattern: WTF_CSRF_ENABLED = False
+      - pattern: WTF_CSRF_CHECK_DEFAULT = False
+      - pattern: $APP.config["WTF_CSRF_ENABLED"] = False
+      - pattern: $APP.config["WTF_CSRF_CHECK_DEFAULT"] = False
+
+  - id: 8200.python.hardcoded-secret-key
+    message: >-
+      The framework secret key (Flask `secret_key` / Django `SECRET_KEY`) is
+      a string literal in the source code. This key signs session cookies,
+      password-reset links and CSRF tokens; anyone who can read the
+      repository can forge a session for any user, and with some session
+      serializers reach code execution. Load it from an environment variable
+      or secret manager and rotate the exposed value.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: SECRET_KEY = "$S"
+          - pattern: $APP.secret_key = "$S"
+          - pattern: $APP.config["SECRET_KEY"] = "$S"
+          - pattern: $APP.config.update(..., SECRET_KEY="$S", ...)
+          - pattern: JWT_SECRET_KEY = "$S"
+          - pattern: $APP.config["JWT_SECRET_KEY"] = "$S"
+      - metavariable-regex:
+          metavariable: $S
+          regex: .+
+
+  - id: 8200.python.insecure-cookie-flags
+    message: >-
+      A session or auth cookie is configured without the `Secure` or
+      `HttpOnly` protection (explicitly set to `False`). Without `Secure`
+      the cookie is sent over plain HTTP and can be captured on the network;
+      without `HttpOnly` any XSS bug can read it and hijack the session. Set
+      both to `True` in production (and `SameSite` to `Lax` or `Strict`).
+    severity: WARNING
+    languages: [python]
+    metadata:
+      cwe: "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    pattern-either:
+      - pattern: SESSION_COOKIE_SECURE = False
+      - pattern: SESSION_COOKIE_HTTPONLY = False
+      - pattern: CSRF_COOKIE_SECURE = False
+      - pattern: $APP.config["SESSION_COOKIE_SECURE"] = False
+      - pattern: $APP.config["SESSION_COOKIE_HTTPONLY"] = False
+      - pattern: $RESP.set_cookie(..., httponly=False, ...)
+      - pattern: $RESP.set_cookie(..., secure=False, ...)
+
+  - id: 8200.python.cors-any-origin-with-credentials
+    message: >-
+      CORS allows every origin while also allowing credentials. Any website
+      a logged-in user visits can then call your API with the user's cookies
+      and read the responses (account data theft, actions on their behalf).
+      List the exact origins you trust instead of `*` / allow-all.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      cwe: "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    pattern-either:
+      - pattern: $APP.add_middleware($CORS, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
+      - pattern: $APP.add_middleware($CORS, ..., allow_credentials=True, ..., allow_origins=["*"], ...)
+      - pattern: $APP.add_middleware($CORS, ..., allow_origin_regex=".*", ..., allow_credentials=True, ...)
+      - pattern: CORSMiddleware(..., allow_origins=["*"], ..., allow_credentials=True, ...)
+      - pattern: flask_cors.CORS(..., origins="*", ..., supports_credentials=True, ...)
+      - pattern: flask_cors.CORS(..., supports_credentials=True, ..., origins="*", ...)
+      - patterns:
+          - pattern: flask_cors.CORS(..., supports_credentials=True, ...)
+          - pattern-not: flask_cors.CORS(..., origins=$ORIGINS, ...)
+          - pattern-not: flask_cors.CORS(..., resources=$RES, ...)
+      - patterns:
+          - pattern-either:
+              - pattern: CORS_ALLOW_ALL_ORIGINS = True
+              - pattern: CORS_ORIGIN_ALLOW_ALL = True
+          - pattern-either:
+              - pattern-inside: |
+                  CORS_ALLOW_CREDENTIALS = True
+                  ...
+              - pattern-inside: |
+                  $FLAG = True
+                  ...
+                  CORS_ALLOW_CREDENTIALS = True

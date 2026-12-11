@@ -1,0 +1,29 @@
+# Django / Jinja templates that disable escaping on request data.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.python.template-safe-filter-on-request-data
+    message: >-
+      A template prints request data (`request.GET`, `request.POST`,
+      `request.args`, ...) through the `|safe` filter or inside an
+      `{% autoescape off %}` block, which disables HTML escaping. A crafted
+      link then runs the attacker's script in the victim's browser
+      (reflected XSS). Remove `|safe` and let the template engine escape the
+      value.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.html"
+        - "*.htm"
+        - "*.jinja"
+        - "*.jinja2"
+        - "*.j2"
+        - "*.djhtml"
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern-regex: '\{\{\s*request\.(GET|POST|COOKIES|META|args|form|values|cookies|headers|query_params)\b[^}]*\|\s*safe\b[^}]*\}\}'
+      - pattern-regex: '(?s)\{%\s*autoescape\s+(off|false)\s*%\}(?:(?!\{%\s*endautoescape).)*?\{\{\s*request\.(GET|POST|COOKIES|META|args|form|values|cookies|headers|query_params)\b[^}]*\}\}'

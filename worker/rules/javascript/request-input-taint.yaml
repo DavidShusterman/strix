@@ -1,0 +1,482 @@
+# Taint rules: HTTP request input (Express / Koa / Next.js route handlers)
+# flowing into a dangerous sink. Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.javascript.sql-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data flows into the text of a SQL statement. An attacker can
+      change the query (read or modify any table, bypass a login) by sending
+      SQL syntax in the parameter. Keep the SQL text constant and pass values
+      separately as bound parameters (`?` / `$1` placeholders, or the query
+      builder's own value binding).
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: parseFloat(...)
+          - pattern: Number(...)
+          - pattern: $X.escape(...)
+          - pattern: $X.escapeId(...)
+          - pattern: $X.escapeLiteral(...)
+          - pattern: $X.escapeIdentifier(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($Q, ...)
+              - pattern: $DB.execute($Q, ...)
+              - pattern: $DB.raw($Q, ...)
+              - pattern: $DB.whereRaw($Q, ...)
+              - pattern: $DB.orderByRaw($Q, ...)
+              - pattern: $DB.havingRaw($Q, ...)
+              - pattern: $DB.literal($Q)
+              - pattern: $DB.$queryRawUnsafe($Q, ...)
+              - pattern: $DB.$executeRawUnsafe($Q, ...)
+          - focus-metavariable: $Q
+
+  - id: 8200.javascript.command-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data is used to build a shell command. Shell metacharacters
+      in the parameter (`;`, `|`, `$(...)`, backticks) let an attacker run any
+      command on the server. Do not go through a shell: call `execFile` or
+      `spawn` with a fixed program and an argument array, and validate the
+      value against an allow-list.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: exec($CMD, ...)
+              - pattern: execSync($CMD, ...)
+              - pattern: execAsync($CMD, ...)
+              - pattern: execPromise($CMD, ...)
+              - pattern: $CP.exec($CMD, ...)
+              - pattern: $CP.execSync($CMD, ...)
+              - pattern: "spawn($CMD, ..., {..., shell: true, ...})"
+              - pattern: "spawnSync($CMD, ..., {..., shell: true, ...})"
+              - pattern: "$CP.spawn($CMD, ..., {..., shell: true, ...})"
+              - pattern: "$CP.spawnSync($CMD, ..., {..., shell: true, ...})"
+          - metavariable-regex:
+              metavariable: $CP
+              regex: ^(?:child_process|childProcess|cp|proc|shell|shelljs)$
+          - focus-metavariable: $CMD
+
+  - id: 8200.javascript.code-injection-request-input
+    mode: taint
+    message: >-
+      HTTP request data is evaluated as JavaScript (`eval`, `new Function`,
+      the `vm` module) or used as a module path for `require`. An attacker can
+      run arbitrary code inside the server process. Remove the dynamic
+      evaluation: parse data with `JSON.parse`, and map user choices to
+      functions or modules through a fixed lookup table.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-94: Code Injection"
+      owasp: "A03:2021 - Injection"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: eval($CODE)
+              - pattern: new Function(..., $CODE)
+              - pattern: Function(..., $CODE)
+              - pattern: vm.runInNewContext($CODE, ...)
+              - pattern: vm.runInThisContext($CODE, ...)
+              - pattern: vm.runInContext($CODE, ...)
+              - pattern: new vm.Script($CODE, ...)
+              - pattern: require($CODE)
+          - focus-metavariable: $CODE
+
+  - id: 8200.javascript.nosql-injection-request-input
+    mode: taint
+    message: >-
+      A value taken from the request body or query string is placed in a
+      MongoDB/Mongoose query filter without being forced to a string. Body
+      parsers turn `{"password": {"$ne": null}}` or `?user[$gt]=` into
+      objects, so an attacker can inject query operators and match records
+      they should not (classic login bypass). Convert each value with
+      `String(...)` / a schema validator (zod, joi) before using it, or use
+      `mongo-sanitize`.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-943: Improper Neutralization of Special Elements in Data Query Logic"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.body
+              - pattern: await $REQ.json()
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern: ctx.request.body
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: String(...)
+          - pattern: $X.toString()
+          - pattern: parseInt(...)
+          - pattern: parseFloat(...)
+          - pattern: Number(...)
+          - pattern: Boolean(...)
+          - pattern: new ObjectId(...)
+          - pattern: new $M.ObjectId(...)
+          - pattern: new $M.Types.ObjectId(...)
+          - pattern: $M.Types.ObjectId(...)
+          - pattern: mongoSanitize(...)
+          - pattern: sanitize(...)
+          - pattern: $SCHEMA.parse(...)
+          - pattern: $SCHEMA.safeParse(...)
+          - pattern: $SCHEMA.validate(...)
+          - pattern: "`...`"
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $MODEL.findOne($FILTER, ...)
+              - pattern: $MODEL.find($FILTER, ...)
+              - pattern: $MODEL.findOneAndUpdate($FILTER, ...)
+              - pattern: $MODEL.findOneAndDelete($FILTER, ...)
+              - pattern: $MODEL.findOneAndRemove($FILTER, ...)
+              - pattern: $MODEL.updateOne($FILTER, ...)
+              - pattern: $MODEL.updateMany($FILTER, ...)
+              - pattern: $MODEL.deleteOne($FILTER, ...)
+              - pattern: $MODEL.deleteMany($FILTER, ...)
+              - pattern: $MODEL.countDocuments($FILTER, ...)
+              - pattern: $MODEL.exists($FILTER, ...)
+          - focus-metavariable: $FILTER
+
+  - id: 8200.javascript.reflected-xss-request-input
+    mode: taint
+    message: >-
+      HTTP request data is written straight into an HTML response
+      (`res.send` / `res.write` / `res.end`). A crafted link makes the
+      victim's browser run the attacker's script in your site's origin
+      (session theft, actions on the user's behalf). HTML-escape the value
+      before output, render through a template engine that auto-escapes, or
+      return JSON with `res.json`.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-79: Cross-site Scripting"
+      owasp: "A03:2021 - Injection"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: parseFloat(...)
+          - pattern: Number(...)
+          - pattern: escapeHtml(...)
+          - pattern: escape(...)
+          - pattern: encodeURIComponent(...)
+          - pattern: sanitizeHtml(...)
+          - pattern: $LIB.sanitize(...)
+          - pattern: $LIB.escape(...)
+          - pattern: $LIB.encode(...)
+          - pattern: JSON.stringify(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.send($OUT)
+              - pattern: $RES.write($OUT, ...)
+              - pattern: $RES.end($OUT, ...)
+              - pattern: $RES.status(...).send($OUT)
+          - metavariable-regex:
+              metavariable: $RES
+              regex: ^(?:res|response|reply)$
+          - pattern-not: $RES.send({...})
+          - pattern-not: $RES.send([...])
+          - pattern-not: $RES.status(...).send({...})
+          - pattern-not: $RES.status(...).send([...])
+          - focus-metavariable: $OUT
+
+  - id: 8200.javascript.ssrf-request-input
+    mode: taint
+    message: >-
+      The URL of a server-side HTTP request is controlled by request input
+      (server-side request forgery). An attacker can make the server call
+      internal services that are not reachable from the internet, such as the
+      cloud metadata endpoint (169.254.169.254), admin panels or databases,
+      and read the answer. Do not accept full URLs from clients; build the URL
+      from a fixed origin, or validate the host against an allow-list and
+      block private address ranges.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-918: Server-Side Request Forgery"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+          - pattern: encodeURIComponent(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fetch($URL, ...)
+              - pattern: axios($URL, ...)
+              - pattern: axios.$METHOD($URL, ...)
+              - pattern: "axios({..., url: $URL, ...})"
+              - pattern: got($URL, ...)
+              - pattern: got.$METHOD($URL, ...)
+              - pattern: request($URL, ...)
+              - pattern: request.$METHOD($URL, ...)
+              - pattern: needle($M, $URL, ...)
+              - pattern: needle.$METHOD($URL, ...)
+              - pattern: superagent.$METHOD($URL, ...)
+              - pattern: http.get($URL, ...)
+              - pattern: https.get($URL, ...)
+              - pattern: http.request($URL, ...)
+              - pattern: https.request($URL, ...)
+          # a literal scheme+host prefix means only the path is user-controlled
+          - metavariable-regex:
+              metavariable: $URL
+              regex: ^(?![`"']https?://[\w.:-]+[/?])
+          - focus-metavariable: $URL
+
+  - id: 8200.javascript.path-traversal-request-input
+    mode: taint
+    message: >-
+      A file path is built from HTTP request data. With `../` sequences (or an
+      absolute path) an attacker can read, overwrite or delete files outside
+      the intended folder, for example `.env`, source code or SSH keys. Take
+      only `path.basename()` of the user value, resolve the final path and
+      check that it still starts with the intended base directory, or use
+      `res.sendFile(name, { root })`.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-22: Path Traversal"
+      owasp: "A01:2021 - Broken Access Control"
+      confidence: high
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: path.basename(...)
+          - pattern: basename(...)
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $FS.$FN($PATH, ...)
+              - pattern: $FS.promises.$FN($PATH, ...)
+          - metavariable-regex:
+              metavariable: $FS
+              regex: ^(?:fs|fsp|fse|fsPromises|promises)$
+          - metavariable-regex:
+              metavariable: $FN
+              regex: ^(?:readFile|readFileSync|createReadStream|writeFile|writeFileSync|createWriteStream|appendFile|appendFileSync|unlink|unlinkSync|rm|rmSync|rmdir|readdir|readdirSync|open|openSync|stat|statSync|copyFile|rename)$
+          - focus-metavariable: $PATH
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.sendFile($PATH, ...)
+              - pattern: $RES.download($PATH, ...)
+          - pattern-not: "$RES.sendFile($PATH, {..., root: $ROOT, ...}, ...)"
+          - pattern-not: "$RES.download($PATH, ..., {..., root: $ROOT, ...}, ...)"
+          - focus-metavariable: $PATH
+
+  - id: 8200.javascript.open-redirect-request-input
+    mode: taint
+    message: >-
+      The redirect target comes from HTTP request data. An attacker can send
+      victims a link to your real domain that forwards them to a phishing
+      site, and in OAuth/login flows can steal tokens. Redirect only to
+      relative paths that start with a single `/`, or check the target
+      against an allow-list of hosts.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-601: Open Redirect"
+      owasp: "A01:2021 - Broken Access Control"
+      confidence: medium
+      category: security
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+              - pattern: $REQ.nextUrl.searchParams
+              - pattern: await $REQ.json()
+              - pattern: await $REQ.formData()
+              - pattern: await $REQ.text()
+              - pattern: new URL($REQ.url)
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(?:req|request)$
+      - pattern-either:
+          - pattern: ctx.request.body
+          - pattern: ctx.request.query
+          - pattern: ctx.query
+          - pattern: ctx.params
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+          - pattern: encodeURIComponent(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.redirect($URL)
+              - pattern: $RES.redirect($CODE, $URL)
+              - pattern: NextResponse.redirect($URL, ...)
+              - pattern: Response.redirect($URL, ...)
+              - pattern: redirect($URL, ...)
+              - pattern: $RES.setHeader("Location", $URL)
+              - pattern: $RES.location($URL)
+          # a literal "/path" or "https://host/" prefix keeps the host fixed
+          - metavariable-regex:
+              metavariable: $URL
+              regex: ^(?![`"'](?:/[^/\\$`"']|https?://[\w.:-]+[/?]))
+          - focus-metavariable: $URL

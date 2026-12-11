@@ -1,0 +1,107 @@
+# nginx configuration weaknesses (regex rules on *.conf / nginx files).
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.generic.nginx.autoindex-enabled
+    message: >-
+      `autoindex on` makes nginx list the contents of directories that
+      have no index file. Visitors can browse and download everything in
+      that folder: backups, database dumps, uploaded documents, `.git`
+      data. Set `autoindex off` (the default) unless the directory is
+      meant to be a public file listing.
+    severity: WARNING
+    languages: [regex]
+    paths:
+      include:
+        - "*.conf"
+        - "*.conf.template"
+        - "*.nginx"
+        - "nginx.conf*"
+        - "**/nginx/**"
+        - "**/sites-available/*"
+        - "**/sites-enabled/*"
+        - "**/conf.d/*"
+    metadata:
+      cwe: "CWE-548: Exposure of Information Through Directory Listing"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    pattern-regex: '(?m)^[ \t]*autoindex[ \t]+on[ \t]*;'
+
+  - id: 8200.generic.nginx.weak-tls-protocol
+    message: >-
+      `ssl_protocols` enables SSLv3, TLS 1.0 or TLS 1.1. These protocol
+      versions have known attacks (POODLE, BEAST) and are rejected by
+      current browsers and by PCI DSS; keeping them on lets an attacker
+      downgrade connections and weakens the encryption of logins and
+      payments. Use `ssl_protocols TLSv1.2 TLSv1.3;`.
+    severity: WARNING
+    languages: [regex]
+    paths:
+      include:
+        - "*.conf"
+        - "*.conf.template"
+        - "*.nginx"
+        - "nginx.conf*"
+        - "**/nginx/**"
+        - "**/sites-available/*"
+        - "**/sites-enabled/*"
+        - "**/conf.d/*"
+    metadata:
+      cwe: "CWE-326: Inadequate Encryption Strength"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-regex: '(?m)^[ \t]*ssl_protocols[ \t]+[^;#\n]*\b(?:SSLv2|SSLv3|TLSv1(?:\.1)?)(?![.\d])[^;\n]*;'
+
+  - id: 8200.generic.nginx.alias-path-traversal
+    message: >-
+      A `location` without a trailing slash is mapped with an `alias` that
+      ends in a slash (off-by-slash). A request such as `/static../secret`
+      then resolves to the parent of the aliased folder, so visitors can
+      read files next to it (application source, `.env`, backups). Make
+      both sides end the same way: `location /static/ { alias /srv/static/; }`.
+    severity: ERROR
+    languages: [regex]
+    paths:
+      include:
+        - "*.conf"
+        - "*.conf.template"
+        - "*.nginx"
+        - "nginx.conf*"
+        - "**/nginx/**"
+        - "**/sites-available/*"
+        - "**/sites-enabled/*"
+        - "**/conf.d/*"
+    metadata:
+      cwe: "CWE-22: Path Traversal"
+      owasp: "A01:2021 - Broken Access Control"
+      confidence: high
+      category: security
+    pattern-regex: '(?m)^[ \t]*location[ \t]+(?:\^~[ \t]+)?/[^\s{]*[^/\s{][ \t]*\{[^}]*?\balias[ \t]+[^;\s]*/[ \t]*;'
+
+  - id: 8200.generic.nginx.proxy-pass-user-controlled-host
+    message: >-
+      The upstream host in `proxy_pass` is taken from the request (a query
+      argument, header, cookie or the `Host` header). Anyone can make
+      nginx send requests to hosts of their choice, including internal
+      services and the cloud metadata endpoint (SSRF / open proxy). Use a
+      fixed upstream, or map the request value to an allow-list of
+      upstreams with a `map` block.
+    severity: ERROR
+    languages: [regex]
+    paths:
+      include:
+        - "*.conf"
+        - "*.conf.template"
+        - "*.nginx"
+        - "nginx.conf*"
+        - "**/nginx/**"
+        - "**/sites-available/*"
+        - "**/sites-enabled/*"
+        - "**/conf.d/*"
+    metadata:
+      cwe: "CWE-918: Server-Side Request Forgery"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+      confidence: medium
+      category: security
+    pattern-regex: '(?m)^[ \t]*proxy_pass[ \t]+(?:https?://)?[^\s;/$]*\$(?:arg_\w+|http_\w+|cookie_\w+|host\b|query_string\b|args\b)'

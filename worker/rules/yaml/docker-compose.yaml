@@ -1,0 +1,149 @@
+# docker-compose weaknesses. Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.yaml.compose-privileged-container
+    message: >-
+      The service runs with `privileged: true`. A privileged container has
+      almost all host capabilities and access to host devices, so anyone
+      who gets code execution inside it (for example through a web
+      vulnerability) can break out and take over the host and every other
+      container. Remove `privileged` and grant only the specific
+      capability or device that is needed (`cap_add`, `devices`).
+    severity: ERROR
+    languages: [yaml]
+    metadata:
+      cwe: "CWE-250: Execution with Unnecessary Privileges"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern: "privileged: true"
+
+  - id: 8200.yaml.compose-docker-socket-mount
+    message: >-
+      The Docker socket (`/var/run/docker.sock`) is mounted into a
+      container. Access to the socket is equivalent to root on the host:
+      code inside the container can start a privileged container, mount
+      the host filesystem and read every secret. If the service is
+      reachable from the network, one bug in it compromises the whole
+      server. Remove the mount, or put a restricting socket proxy in
+      front of it and never expose that service publicly.
+    severity: ERROR
+    languages: [yaml]
+    metadata:
+      cwe: "CWE-250: Execution with Unnecessary Privileges"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-inside: |
+          volumes: ...
+      - pattern-regex: '[^\s"'']*/var/run/docker\.sock[^\s"'']*'
+
+  - id: 8200.yaml.compose-host-namespace
+    message: >-
+      The service shares a host namespace (`network_mode: host`,
+      `pid: host` or `ipc: host`). This removes the isolation between the
+      container and the server: with host networking the container can
+      reach services bound to localhost (databases, admin ports) and every
+      port it opens is public; with the host PID namespace it can see and
+      signal host processes. Use the default bridge network and publish
+      only the ports you need.
+    severity: WARNING
+    languages: [yaml]
+    metadata:
+      cwe: "CWE-668: Exposure of Resource to Wrong Sphere"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-either:
+          - pattern: "network_mode: host"
+          - pattern: "pid: host"
+          - pattern: "ipc: host"
+          - pattern: "userns_mode: host"
+
+  - id: 8200.yaml.compose-dangerous-capability
+    message: >-
+      The service adds a powerful Linux capability (`SYS_ADMIN`, `ALL`,
+      `SYS_PTRACE`, `SYS_MODULE`, `DAC_READ_SEARCH`, `NET_ADMIN`) or turns
+      off seccomp/AppArmor confinement. These settings give code inside
+      the container well-known ways to escape to the host. Drop them and
+      grant only the narrow capability the service really needs.
+    severity: WARNING
+    languages: [yaml]
+    metadata:
+      cwe: "CWE-250: Execution with Unnecessary Privileges"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-either:
+          - patterns:
+              - pattern-inside: |
+                  cap_add: ...
+              - pattern-regex: '\b(SYS_ADMIN|ALL|SYS_PTRACE|SYS_MODULE|DAC_READ_SEARCH|NET_ADMIN|SYS_RAWIO)\b'
+          - patterns:
+              - pattern-inside: |
+                  security_opt: ...
+              - pattern-regex: '\b(seccomp|apparmor)[:=]unconfined\b'
+
+  - id: 8200.yaml.compose-database-port-published
+    message: >-
+      A database, cache or Docker API port (MySQL 3306, PostgreSQL 5432,
+      MongoDB 27017, Redis 6379, Elasticsearch 9200, Memcached 11211,
+      MSSQL 1433, Docker 2375) is published on all host interfaces. Docker
+      publishes ports past the host firewall (ufw), so the service is
+      usually reachable from the internet, where exposed databases are
+      found and ransomed within hours. Remove the `ports` entry (other
+      services reach it over the compose network) or bind it to localhost:
+      `127.0.0.1:5432:5432`.
+    severity: WARNING
+    languages: [yaml]
+    metadata:
+      cwe: "CWE-668: Exposure of Resource to Wrong Sphere"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-inside: |
+          ports: ...
+      - pattern-regex: '(?m)^\s*-\s*["'']?(?:0\.0\.0\.0:)?\d{2,5}:(?:3306|5432|27017|6379|9200|11211|1433|2375)(?:/tcp)?["'']?\s*$'
+
+  - id: 8200.yaml.compose-hardcoded-secret-env
+    message: >-
+      A password, secret or token is written as a literal value in the
+      `environment` section of a compose file. Everyone with repository
+      access can read it, and such defaults are often reused in
+      production. Reference a variable instead
+      (`POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}`) and supply the value from
+      an untracked `.env` file or Docker secrets; rotate the exposed
+      value.
+    severity: WARNING
+    languages: [yaml]
+    metadata:
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-inside: |
+          environment: ...
+      - pattern-regex: '(?i)\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)[A-Z0-9_]*\s*[:=]\s*["'']?(?!["'']?\s*$)(?!\$|true\b|false\b|null\b|/run/secrets)[^\s"''$#]{4,}'

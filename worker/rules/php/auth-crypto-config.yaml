@@ -1,0 +1,151 @@
+# Password hashing, randomness, ciphers, TLS verification and configuration
+# weaknesses in PHP. Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.php.weak-password-hash
+    message: >-
+      A password is hashed with MD5 or SHA-1. These are fast, unsalted
+      hashes: if the database leaks, most passwords are recovered in
+      minutes. Use `password_hash($password, PASSWORD_DEFAULT)` to store
+      and `password_verify()` to check (WordPress: `wp_hash_password`,
+      Laravel: `Hash::make`).
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-916: Use of Password Hash With Insufficient Computational Effort"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: md5($PW, ...)
+          - pattern: sha1($PW, ...)
+          - pattern: hash('md5', $PW, ...)
+          - pattern: hash('sha1', $PW, ...)
+          - pattern: crc32($PW)
+      - metavariable-regex:
+          metavariable: $PW
+          regex: (?i).*(?:passw|pwd|passphrase)
+
+  - id: 8200.php.insecure-random-security-token
+    message: >-
+      A value that looks like a secret (token, password, OTP, nonce, API
+      key, salt, session id) is generated with `rand`, `mt_rand`, `uniqid`,
+      `lcg_value`, `str_shuffle` or `array_rand`. These are predictable:
+      `uniqid` is just the current time, and `mt_rand` output can be
+      reconstructed, so attackers can guess password-reset tokens or
+      codes. Use `random_bytes(32)` / `bin2hex(random_bytes(16))` or
+      `random_int()`.
+    severity: WARNING
+    languages: [php]
+    metadata:
+      cwe: "CWE-338: Use of Cryptographically Weak PRNG"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: $NAME = <... $FN(...) ...>
+      - metavariable-regex:
+          metavariable: $FN
+          regex: ^(?:rand|mt_rand|uniqid|lcg_value|str_shuffle|array_rand|mt_srand|srand)$
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i).*(?:token|secret|passw|otp|nonce|salt|session_?id|api_?key|csrf|reset_?code|verification_?code|auth_?code|activation)
+
+  - id: 8200.php.cipher-ecb-mode
+    message: >-
+      Data is encrypted in ECB mode. ECB encrypts identical plaintext
+      blocks to identical ciphertext blocks, which leaks patterns and lets
+      blocks be replayed or reordered undetected. Use an authenticated
+      mode such as `aes-256-gcm` with a random IV per message, or
+      `sodium_crypto_secretbox`.
+    severity: WARNING
+    languages: [php]
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: openssl_encrypt($DATA, '$ALG', ...)
+              - pattern: openssl_decrypt($DATA, '$ALG', ...)
+          - metavariable-regex:
+              metavariable: $ALG
+              regex: (?i).*-ecb$
+      - pattern: mcrypt_encrypt(..., MCRYPT_MODE_ECB, ...)
+      - pattern: mcrypt_decrypt(..., MCRYPT_MODE_ECB, ...)
+
+  - id: 8200.php.tls-verification-disabled
+    message: >-
+      TLS certificate verification is turned off for an outgoing request
+      (`CURLOPT_SSL_VERIFYPEER`/`VERIFYHOST` set to false or 0, WordPress
+      `sslverify => false`, Guzzle `verify => false`). Anyone on the
+      network path can impersonate the remote server and read or change
+      the traffic, including API keys and payment data. Remove the
+      override; if the server uses a private CA, point `CURLOPT_CAINFO` at
+      its certificate.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-295: Improper Certificate Validation"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYPEER, $OFF)
+              - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYHOST, $OFF)
+              - pattern: "[..., CURLOPT_SSL_VERIFYPEER => $OFF, ...]"
+              - pattern: "[..., CURLOPT_SSL_VERIFYHOST => $OFF, ...]"
+              - pattern: "[..., 'sslverify' => $OFF, ...]"
+              - pattern: "[..., 'verify' => $OFF, ...]"
+              - pattern: "[..., 'verify_peer' => $OFF, ...]"
+              - pattern: "[..., 'verify_peer_name' => $OFF, ...]"
+          - metavariable-regex:
+              metavariable: $OFF
+              regex: (?i)^(?:false|0|'0'|"0")$
+
+  - id: 8200.php.hardcoded-database-password
+    message: >-
+      A database password is written as a string literal in the source
+      code. Anyone who can read the repository or a leaked backup gets
+      direct access to the database, and the password cannot be rotated
+      without changing code. Load credentials from environment variables
+      or a config file that is kept out of version control, and rotate the
+      exposed password.
+    severity: ERROR
+    languages: [php]
+    metadata:
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: mysqli_connect($HOST, $USER, '$PW', ...)
+          - pattern: mysql_connect($HOST, $USER, '$PW', ...)
+          - pattern: new mysqli($HOST, $USER, '$PW', ...)
+          - pattern: new PDO($DSN, $USER, '$PW', ...)
+          - pattern: define('DB_PASSWORD', '$PW')
+          - pattern: define('DB_PASS', '$PW')
+      - metavariable-regex:
+          metavariable: $PW
+          regex: ^(?!(?i:your[_-]|change[_-]?me|xxx|<|\{|\$|password_here|database_password|password$|example)).+
+
+  - id: 8200.php.phpinfo-exposed
+    message: >-
+      `phpinfo()` prints the full server configuration: PHP version and
+      modules, file paths, environment variables (often database passwords
+      and API keys) and request cookies. Left in a reachable script it
+      gives an attacker a map of the server and sometimes the credentials
+      themselves. Delete the call or the whole diagnostic file.
+    severity: WARNING
+    languages: [php]
+    metadata:
+      cwe: "CWE-200: Exposure of Sensitive Information to an Unauthorized Actor"
+      owasp: "A05:2021 - Security Misconfiguration"
+      confidence: high
+      category: security
+    pattern: phpinfo(...)

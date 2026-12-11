@@ -1,0 +1,198 @@
+# JWT handling, password hashing, randomness and cipher configuration.
+# Written from scratch for 8200 Academy.
+rules:
+  - id: 8200.javascript.jwt-none-algorithm
+    message: >-
+      The JWT `none` algorithm is allowed. A token with `alg: none` carries no
+      signature, so anyone can forge a token for any user or role and it will
+      be accepted. Remove `none` and pin verification to the one algorithm
+      you actually sign with, for example `algorithms: ["HS256"]`.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: "$JWT.verify($TOKEN, $KEY, {..., algorithms: [..., \"none\", ...], ...}, ...)"
+      - pattern: "$JWT.verify($TOKEN, $KEY, {..., algorithms: [..., \"None\", ...], ...}, ...)"
+      - pattern: "$JWT.sign($PAYLOAD, $KEY, {..., algorithm: \"none\", ...}, ...)"
+      - pattern: "$JWT.sign($PAYLOAD, $KEY, {..., algorithm: \"None\", ...}, ...)"
+
+  - id: 8200.javascript.jwt-decode-without-verify
+    message: >-
+      `jwt.decode()` only base64-decodes the token; it does not check the
+      signature or expiry. If the decoded claims are used to identify the
+      user or their role, an attacker can simply write their own token and
+      become anyone. Use `jwt.verify(token, secret, { algorithms: [...] })`
+      and trust only its result.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: $JWT.decode($TOKEN, ...)
+      - metavariable-regex:
+          metavariable: $JWT
+          regex: ^(?:jwt|JWT|jsonwebtoken|jsonWebToken)$
+
+  - id: 8200.javascript.jwt-hardcoded-secret
+    message: >-
+      A JWT is signed or verified with a secret written directly in the
+      source code. Anyone who can read the repository (contractors, a leaked
+      backup, a public GitHub repo) can mint valid tokens for any account,
+      and the key cannot be rotated without a deploy. Load the secret from an
+      environment variable or secret manager, use a long random value, and
+      rotate the exposed one.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $JWT.sign($PAYLOAD, "$SECRET", ...)
+          - pattern: $JWT.verify($TOKEN, "$SECRET", ...)
+      - metavariable-regex:
+          metavariable: $JWT
+          regex: ^(?:jwt|JWT|jsonwebtoken|jsonWebToken)$
+      - metavariable-regex:
+          metavariable: $SECRET
+          regex: ^(?!-----BEGIN PUBLIC KEY).+
+
+  - id: 8200.javascript.weak-password-hash
+    message: >-
+      A password is hashed with MD5 or SHA-1. These are fast, unsalted hashes:
+      if the database leaks, most passwords are recovered in minutes with
+      rainbow tables or a GPU. Hash passwords with a slow, salted algorithm
+      built for the job: bcrypt, scrypt or argon2 (`bcrypt.hash(password, 12)`).
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-916: Use of Password Hash With Insufficient Computational Effort"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: $CRYPTO.createHash("$ALG").update($PW, ...)
+              - metavariable-regex:
+                  metavariable: $ALG
+                  regex: (?i)^(?:md5|sha1|sha-1|md4)$
+          - patterns:
+              - pattern: $ALGFN($PW, ...)
+              - metavariable-regex:
+                  metavariable: $ALGFN
+                  regex: ^(?:md5|MD5|sha1|SHA1|CryptoJS\.MD5|CryptoJS\.SHA1)$
+      - metavariable-regex:
+          metavariable: $PW
+          regex: (?i).*(?:passw|pwd|passphrase)
+
+  - id: 8200.javascript.insecure-random-security-token
+    message: >-
+      `Math.random()` is used to create a value that looks like a secret
+      (token, password, OTP, session id, API key, salt). Its output is
+      predictable: an attacker who sees a few values can compute the others
+      and guess reset tokens or session ids. Use `crypto.randomBytes(32)`,
+      `crypto.randomUUID()` or `crypto.getRandomValues()`.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-338: Use of Cryptographically Weak PRNG"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: medium
+      category: security
+    patterns:
+      - pattern: Math.random()
+      - pattern-either:
+          - pattern-inside: $NAME = <... Math.random() ...>
+          - pattern-inside: const $NAME = <... Math.random() ...>
+          - pattern-inside: let $NAME = <... Math.random() ...>
+          - pattern-inside: var $NAME = <... Math.random() ...>
+          - pattern-inside: |
+              function $NAME(...) { ... }
+          - pattern-inside: const $NAME = (...) => { ... }
+          - pattern-inside: const $NAME = (...) => $BODY
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i).*(?:token|secret|passw|otp|nonce|salt|session_?id|api_?key|csrf|reset_?code|verification_?code|auth_?code|invite_?code)
+
+  - id: 8200.javascript.cipher-ecb-mode
+    message: >-
+      A block cipher is used in ECB mode. ECB encrypts identical plaintext
+      blocks to identical ciphertext blocks, which leaks patterns in the data
+      and allows blocks to be cut, replayed or reordered without detection.
+      Use an authenticated mode such as `aes-256-gcm` with a fresh random IV
+      for every message.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $CRYPTO.createCipheriv("$ALG", ...)
+          - pattern: $CRYPTO.createDecipheriv("$ALG", ...)
+          - pattern: createCipheriv("$ALG", ...)
+          - pattern: createDecipheriv("$ALG", ...)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: (?i).*-ecb$
+
+  - id: 8200.javascript.cipher-static-iv
+    message: >-
+      The cipher is created with a fixed initialisation vector (a string
+      literal or an all-zero buffer). Reusing an IV with the same key reveals
+      relationships between messages, and for GCM/CTR it breaks
+      confidentiality and integrity completely. Generate a new IV per message
+      with `crypto.randomBytes(12)` (GCM) or `randomBytes(16)` (CBC) and
+      store it next to the ciphertext.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-329: Generation of Predictable IV with CBC Mode"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    patterns:
+      - pattern-either:
+          - pattern: $CRYPTO.createCipheriv($ALG, $KEY, $IV, ...)
+          - pattern: createCipheriv($ALG, $KEY, $IV, ...)
+      - metavariable-pattern:
+          metavariable: $IV
+          pattern-either:
+            - pattern: "\"...\""
+            - pattern: Buffer.from("...", ...)
+            - pattern: Buffer.alloc($N)
+            - pattern: Buffer.alloc($N, 0)
+            - pattern: new Uint8Array($N)
+            - pattern: Buffer.from([...])
+
+  - id: 8200.javascript.crypto-createcipher-deprecated
+    message: >-
+      `crypto.createCipher`/`createDecipher` derive the key from the password
+      with a single unsalted MD5 pass and use no random IV, so the same
+      password always produces the same keystream and the encryption can be
+      broken. Derive a key with `crypto.scrypt` and use
+      `crypto.createCipheriv("aes-256-gcm", key, randomIv)`.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      owasp: "A02:2021 - Cryptographic Failures"
+      confidence: high
+      category: security
+    pattern-either:
+      - pattern: crypto.createCipher(...)
+      - pattern: crypto.createDecipher(...)
+      - pattern: createCipher(...)
+      - pattern: createDecipher(...)
