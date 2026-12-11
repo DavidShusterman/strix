@@ -346,6 +346,13 @@ async def create_or_reuse(
     backend_name = load_settings().runtime.backend
     backend = get_backend(backend_name)
 
+    # Caido runs as an in-container sidecar reached over an exposed port; that
+    # only works with the container (docker) backend. On any other backend the
+    # tools run without the intercepting proxy.
+    if backend_name != "docker" and proxy:
+        logger.info("Backend %s: running without the Caido proxy", backend_name)
+        proxy = False
+
     if backend_supports_bind_mounts(backend_name):
         bind_mounts = build_bind_mounts(local_sources)
         entries: dict[str | Path, BaseEntry] = {}

@@ -1,0 +1,6 @@
+.venv
+strix_runs
+.git
+benchmarks
+tests
+*.log

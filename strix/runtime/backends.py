@@ -51,8 +51,37 @@ async def _docker_backend(
     return client, session
 
 
+async def _local_backend(
+    *,
+    image: str,  # noqa: ARG001 - unused: tools run in this process's own container
+    manifest: Manifest,
+    exposed_ports: tuple[int, ...],
+    bind_mounts: list[dict[str, Any]] | None = None,  # noqa: ARG001 - no bind mounts
+) -> tuple[Any, Any]:
+    """Run the attack tools in this process's own container, no Docker daemon.
+
+    The SDK's unix_local session runs every ``session.exec`` as a local
+    subprocess. Chosen with ``STRIX_RUNTIME_BACKEND=local`` so Strix can run on
+    a host that has no Docker (Railway): the worker image is built FROM the
+    sandbox image, so the tools and the workspace layout are already here. No
+    Caido proxy and no exposed ports in this mode (session_manager forces
+    ``proxy=False`` for a non-docker backend), so ``exposed_ports`` is ignored.
+    """
+    from agents.sandbox.sandboxes.unix_local import (
+        UnixLocalSandboxClient,
+        UnixLocalSandboxClientOptions,
+    )
+
+    client = UnixLocalSandboxClient()
+    options = UnixLocalSandboxClientOptions(exposed_ports=exposed_ports)
+    session = await client.create(options=options, manifest=manifest)
+    await session.start()
+    return client, session
+
+
 _BACKENDS: dict[str, SandboxBackend] = {
     "docker": _docker_backend,
+    "local": _local_backend,
 }
 
 _BIND_MOUNT_BACKENDS: set[str] = {"docker"}
