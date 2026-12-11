@@ -341,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authed(self) -> bool:
         key = os.environ.get("PENTEST_WORKER_KEY", "")
+        # No key set: the worker runs but accepts no job, so it can boot before
+        # the operator adds the secret. A set key must match exactly.
         return bool(key) and self.headers.get("x-worker-key") == key
 
     def log_message(self, fmt, *args):  # quieter, and never logs bodies
@@ -348,7 +350,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"status": "ok", "busy": bool(STATE.current and STATE.current.status == "running")})
+            self._send(200, {
+                "status": "ok",
+                "configured": bool(os.environ.get("PENTEST_WORKER_KEY")) and bool(os.environ.get("LLM_API_KEY")),
+                "busy": bool(STATE.current and STATE.current.status == "running"),
+            })
             return
         if not self._authed():
             self._send(401, {"error": "unauthorized"})
@@ -391,8 +397,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # The worker boots even before PENTEST_WORKER_KEY is set, so the operator can
+    # add the secret after the first deploy. Until it is set, every job endpoint
+    # answers 401 and nothing can run.
     if not os.environ.get("PENTEST_WORKER_KEY"):
-        raise SystemExit("PENTEST_WORKER_KEY must be set")
+        print("WARNING: PENTEST_WORKER_KEY is not set; refusing every job until it is", flush=True)
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
