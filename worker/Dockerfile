@@ -19,5 +19,9 @@ ENV STRIX_RUNTIME_BACKEND=local \
     STRIX_TELEMETRY=false \
     PYTHONUNBUFFERED=1
 WORKDIR /workspace
-# The sandbox entrypoint sets up the user and (here) skips Caido, then runs us.
-ENTRYPOINT ["docker-entrypoint.sh", "/app/.venv/bin/strix"]
+# The sandbox entrypoint sets up the user and (here) skips Caido, then runs the
+# command. The service runs the worker HTTP server, which launches Strix as a
+# subprocess for each job. (To run Strix by hand instead:
+#   docker run --entrypoint docker-entrypoint.sh <image> /app/.venv/bin/strix -n -t <url> ... )
+ENTRYPOINT ["docker-entrypoint.sh"]
+CMD ["/app/.venv/bin/python", "/app/strix-src/worker/server.py"]
