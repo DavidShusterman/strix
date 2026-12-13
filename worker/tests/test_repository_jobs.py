@@ -149,3 +149,19 @@ class Runs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_last_words_of_a_failed_run_hide_keys_and_stay_short(tmp_path):
+    log = tmp_path / "strix.log"
+    log.write_text(
+        "starting\n\x1b[31mError:\x1b[0m provider returned 404\n"
+        "Authorization: Bearer sk-or-v1-abcdefgh12345678\n"
+        "clone used ghs_ABCDEFGH12345678\n\n"
+        "litellm.NotFoundError: no endpoints found matching your data policy\n"
+    )
+    words = server._last_words(log)
+    assert "no endpoints found matching your data policy" in words
+    assert "provider returned 404" in words and "\x1b" not in words
+    assert "sk-or-v1" not in words and "ghs_ABCDEFGH" not in words
+    assert len(server._last_words(log, limit=40)) <= 40
+    assert server._last_words(tmp_path / "missing.log") == ""

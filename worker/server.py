@@ -363,6 +363,23 @@ def _collect(job: Job) -> None:
             job.findings.append(finding)
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SECRETISH = re.compile(r"(gh[a-z]_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|fw_[A-Za-z0-9]{8,}|Bearer\s+\S+|x-access-token:\S+)")
+
+
+def _last_words(path: Path, lines: int = 6, limit: int = 600) -> str:
+    """The end of a failed run's log, so the operator sees why it failed without
+    opening the container: the last few lines, without colour codes, with
+    anything shaped like a key or a token blanked, and cut to a short length."""
+    try:
+        text = path.read_text(errors="replace")[-20000:]
+    except OSError:
+        return ""
+    kept = [ln.strip() for ln in _ANSI.sub("", text).splitlines() if ln.strip()]
+    tail = " | ".join(kept[-lines:])
+    return _SECRETISH.sub("[hidden]", tail)[-limit:]
+
+
 def run_job(job: Job) -> None:
     spec = job.spec
     (job.dir / "authorization.txt").write_text(spec["authorization"])
@@ -391,6 +408,11 @@ def run_job(job: Job) -> None:
             job.status = "completed" if job.findings else "failed"
             if not job.detail:
                 job.detail = f"strix exited with code {code}"
+                if job.status == "failed":
+                    log.flush()
+                    why = _last_words(job.dir / "strix.log")
+                    if why:
+                        job.detail += f": {why}"
     except Exception as exc:  # noqa: BLE001 - report, never crash the server
         job.status = "failed"
         job.detail = f"{type(exc).__name__}: {exc}"
