@@ -45,6 +45,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -364,6 +365,7 @@ def _collect(job: Job) -> None:
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ERROR_LINE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception)\b")
 _SECRETISH = re.compile(r"(gh[a-z]_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|fw_[A-Za-z0-9]{8,}|Bearer\s+\S+|x-access-token:\S+)")
 
 
@@ -376,8 +378,52 @@ def _last_words(path: Path, lines: int = 6, limit: int = 600) -> str:
     except OSError:
         return ""
     kept = [ln.strip() for ln in _ANSI.sub("", text).splitlines() if ln.strip()]
-    tail = " | ".join(kept[-lines:])
+    # A traceback ends with the error itself; that line says more than the frames above it.
+    errors = [i for i, ln in enumerate(kept) if _ERROR_LINE.match(ln)]
+    tail = " | ".join(kept[errors[-1]:][:lines] if errors else kept[-lines:])
     return _SECRETISH.sub("[hidden]", tail)[-limit:]
+
+
+OPENROUTER = "https://openrouter.ai/api/v1"
+
+
+def _get_json(url: str, key: str) -> dict:
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 - fixed https URL
+        return json.loads(response.read() or b"{}")
+
+
+def credit_left(get=_get_json) -> float | None:
+    """US dollars the model account can still spend, or None when that is not
+    knowable (another provider, no key, the provider did not answer). The smaller
+    of the account's balance and the key's own limit."""
+    key = os.environ.get("LLM_API_KEY", "")
+    if not key or not os.environ.get("STRIX_LLM", "").startswith("openrouter/"):
+        return None
+    found: list[float] = []
+    try:
+        data = get(f"{OPENROUTER}/credits", key).get("data") or {}
+        if isinstance(data.get("total_credits"), (int, float)) and isinstance(data.get("total_usage"), (int, float)):
+            found.append(float(data["total_credits"]) - float(data["total_usage"]))
+    except Exception:  # noqa: BLE001 - not knowing is not a reason to refuse
+        pass
+    try:
+        data = get(f"{OPENROUTER}/key", key).get("data") or {}
+        if isinstance(data.get("limit_remaining"), (int, float)):
+            found.append(float(data["limit_remaining"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return min(found) if found else None
+
+
+def check_credit(spec: dict, left: float | None) -> None:
+    """A job whose budget cap the model account cannot cover is refused before it
+    starts. The provider holds back the price of every request in flight, so a
+    run with less than its cap available dies part-way, having spent money on
+    nothing: that happened twice before this check."""
+    if left is not None and left < spec["budget"]:
+        raise Refused(f"the model account has ${max(left, 0):.2f} of credit left, less than this job's "
+                      f"${spec['budget']:g} cap; add credit at the model provider or lower the cap")
 
 
 def run_job(job: Job) -> None:
@@ -505,6 +551,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             spec = validate(body)
+            check_credit(spec, credit_left())
             job = STATE.start(spec)
         except Refused as exc:
             code = 409 if "already running" in str(exc) else 400

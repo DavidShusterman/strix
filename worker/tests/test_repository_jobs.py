@@ -147,6 +147,65 @@ class Runs(unittest.TestCase):
         self.assertFalse((job.dir / "source").exists())
 
 
+class Credit(unittest.TestCase):
+    """A job the model account cannot pay for is refused before it starts."""
+
+    def setUp(self):
+        self._env = {k: os.environ.get(k) for k in ("LLM_API_KEY", "STRIX_LLM")}
+        os.environ.update(LLM_API_KEY="k", STRIX_LLM="openrouter/z-ai/glm-5.3")
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    @staticmethod
+    def _answers(credits=None, key=None):
+        def get(url, _key):
+            body = credits if url.endswith("/credits") else key
+            if isinstance(body, Exception):
+                raise body
+            return {"data": body or {}}
+        return get
+
+    def test_the_smaller_of_balance_and_key_limit_is_what_is_left(self):
+        import server
+        get = self._answers({"total_credits": 10, "total_usage": 7.2}, {"limit_remaining": 92.7})
+        self.assertAlmostEqual(server.credit_left(get), 2.8)
+        get = self._answers({"total_credits": 500, "total_usage": 7.2}, {"limit_remaining": 40})
+        self.assertAlmostEqual(server.credit_left(get), 40)
+
+    def test_a_key_without_a_limit_leaves_the_balance(self):
+        import server
+        get = self._answers({"total_credits": 10, "total_usage": 4}, {"limit_remaining": None})
+        self.assertAlmostEqual(server.credit_left(get), 6)
+
+    def test_not_knowable_is_none_and_refuses_nothing(self):
+        import server
+        self.assertIsNone(server.credit_left(self._answers(OSError("down"), OSError("down"))))
+        os.environ["STRIX_LLM"] = "anthropic/claude"
+        self.assertIsNone(server.credit_left(self._answers({"total_credits": 1, "total_usage": 1}, {})))
+        server.check_credit({"budget": 5.0}, None)
+
+    def test_a_cap_above_what_is_left_is_refused_with_the_numbers(self):
+        import server
+        with self.assertRaises(server.Refused) as caught:
+            server.check_credit({"budget": 5.0}, 2.79)
+        self.assertIn("$2.79", str(caught.exception))
+        self.assertIn("$5 cap", str(caught.exception))
+        server.check_credit({"budget": 2.0}, 2.79)
+
+    def test_a_traceback_is_reported_by_its_error_line(self):
+        import server
+        log = Path(TMP) / "trace.log"
+        log.write_text("Traceback (most recent call last):\n  File \"x.py\", line 1, in f\n    raise APIError(\n"
+                       "litellm.exceptions.APIError: OpenrouterException - would exceed your available credits\n")
+        said = server._last_words(log)
+        self.assertTrue(said.startswith("litellm.exceptions.APIError: OpenrouterException"), said)
+
+
 if __name__ == "__main__":
     unittest.main()
 
