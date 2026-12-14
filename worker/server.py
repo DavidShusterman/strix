@@ -515,14 +515,15 @@ def run_job(job: Job) -> None:
         elif code == 0:
             job.status = "completed"
         else:
+            # A run that left findings is a finished run whatever its exit code (a completed review exited with 2),
+            # so the code is only reported when there is nothing else to show.
             job.status = "completed" if job.findings else "failed"
-            if not job.detail:
+            if job.status == "failed" and not job.detail:
                 job.detail = f"strix exited with code {code}"
-                if job.status == "failed":
-                    log.flush()
-                    why = _last_words(job.dir / "strix.log")
-                    if why:
-                        job.detail += f": {why}"
+                log.flush()
+                why = _last_words(job.dir / "strix.log")
+                if why:
+                    job.detail += f": {why}"
     except Exception as exc:  # noqa: BLE001 - report, never crash the server
         job.status = "failed"
         job.detail = f"{type(exc).__name__}: {exc}"
