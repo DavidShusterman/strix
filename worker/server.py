@@ -547,10 +547,12 @@ def credit_left(get=_get_json) -> float | None:
     return min(found) if found else None
 
 
-# The provider holds back the price of every request in flight (their full
-# output allowance), so a run needs more than its cap on the account. The two
-# runs that died had $4.10 and $2.79 left at the moment they were refused.
-CREDIT_RESERVE_USD = float(os.environ.get("PENTEST_CREDIT_RESERVE_USD", "5"))
+# The provider holds back the price of every request in flight, so a run needs
+# more than its cap on the account. With every call's output limited (see
+# MAX_OUTPUT_TOKENS) that hold is about twenty cents a request at the dearest
+# price; before the limit it was about four dollars, and runs died with $4.10
+# and $2.79 still on the account.
+CREDIT_RESERVE_USD = float(os.environ.get("PENTEST_CREDIT_RESERVE_USD", "2"))
 
 
 def check_credit(spec: dict, left: float | None, reserve: float | None = None) -> None:
