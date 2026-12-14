@@ -466,6 +466,13 @@ class Tools(unittest.TestCase):
         found = code_tools.read_kingfisher(data, self.SRC, self.TARGET)
         self.assertEqual(sorted(f["severity"] for f in found), ["high", "low"])
         self.assertNotIn("((", json.dumps(found, ensure_ascii=False))
+        # The tool may give only the secret itself: the line it sits on says where it points.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "ci.yml").write_text("env:\n  DATABASE_URL: postgresql://yalla:pw@localhost:5432/db\n")
+            only_value = [{"rule": rule, "finding": {"snippet": "pw", "path": f"{tmp}/ci.yml", "line": 2, "validation": {"status": "Not Attempted"}}}]
+            self.assertEqual(code_tools.read_kingfisher(only_value, src, self.TARGET)[0]["severity"], "low")
         self.assertTrue(code_tools.is_sample_value("http://user:pw@127.0.0.1:8080"))
         self.assertFalse(code_tools.is_sample_value("postgres://a:b@db.acme.io/x"))
 

@@ -300,7 +300,8 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
         line = found.get("line") or found.get("start_line")
         status = str((found.get("validation") or {}).get("status") or "").lower()
         live = "active" in status and "inactive" not in status
-        sample = (is_sample_place(path) or is_sample_value(str(found.get("snippet") or ""))) and not live
+        line_text = _line_of(source, path, line)
+        sample = (is_sample_place(path) or is_sample_value(str(found.get("snippet") or "")) or is_sample_value(line_text)) and not live
         group = groups.setdefault((name, sample), {"name": name, "sample": sample, "live": False, "places": [], "locations": []})
         group["live"] = group["live"] or live
         place = path + (f":{line}" if line else "")
@@ -308,7 +309,7 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
             continue
         group["places"].append(place)
         if len(group["locations"]) < EXCERPTS:
-            text = _line_of(source, path, line)
+            text = line_text
             if text:
                 group["locations"].append(_location(path, line, _excerpt(mask(text, str(found.get("snippet") or "")))))
     findings = []
