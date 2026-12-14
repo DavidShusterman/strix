@@ -7,18 +7,23 @@ Three tools that are already in the worker's image run over a clone:
   kingfisher   secrets left in the code, and whether one is still live
 
 Each tool's output is turned into findings of the shape the worker returns for
-a review, so the platform stores and shows them the same way. A finding carries
-its Hebrew for the customer's report (`he`), written here from the tool's own
-facts: these are fixed sentences about a library, a secret or a rule, and need
-no model to phrase them.
+a review, so the platform stores and shows them the same way, each place with
+the line of code it points at (`code_locations`, the AI review's shape). A
+library or a secret carries its Hebrew for the customer's report (`he`), fixed
+sentences from the tool's facts. A rule of risky code does not: what it means
+depends on the code, so the platform writes it from the rule's message and the
+lines (src/scanner/pentest-hebrew.ts).
 
 A secret's value never leaves this module: a finding says which kind of secret,
-in which file and on which line, and whether it still works.
+where, whether it still works, and shows the line with the value masked. A
+secret that only appears in tests, examples or documentation is reported apart,
+as what it most likely is: a sample value to confirm, not a leak.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -27,6 +32,9 @@ RULES = "/opt/opengrep-rules"
 # Past this many findings of one tool the rest are counted, not listed.
 MAX_PER_TOOL = 80
 LOCATIONS_SHOWN = 8
+# How many places of one finding carry their line of code, and how long a line may be.
+EXCERPTS = 5
+EXCERPT_CHARS = 220
 
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
 TOOL_ORDER = ["kingfisher", "opengrep", "osv-scanner"]
@@ -37,12 +45,12 @@ def _id(tool: str, *parts: str) -> str:
 
 
 def _finding(tool: str, key: tuple, severity: str, title: str, description: str, remediation: str,
-             target: str, place: str, cwe: str, he: dict) -> dict:
+             target: str, place: str, cwe: str, he: dict | None) -> dict:
     return {
         "id": _id(tool, *key), "source": tool, "severity": severity, "confidence": "Tool",
         "title": title, "description": description, "remediation": remediation, "poc": "",
         "asset": f"{target}:{place}" if place else target, "asset_type": "code", "cwe": cwe,
-        "code_locations": [], "tags": ["code-tools", tool], "he": he,
+        "code_locations": [], "tags": ["code-tools", tool], **({"he": he} if he else {}),
     }
 
 
@@ -63,6 +71,74 @@ def _cwe(value) -> str:
     return head if head.upper().startswith("CWE-") else ""
 
 
+def _line_of(source: Path, path: str, line) -> str:
+    """The line of code a tool points at, read from the clone; empty when it cannot be read."""
+    try:
+        number = int(line)
+    except (TypeError, ValueError):
+        return ""
+    if number < 1 or not path:
+        return ""
+    try:
+        with (source / path).open(errors="replace") as fh:
+            for index, text in enumerate(fh, start=1):
+                if index == number:
+                    return text.rstrip("\n")
+    except OSError:
+        return ""
+    return ""
+
+
+def _excerpt(text: str) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= EXCERPT_CHARS else flat[:EXCERPT_CHARS] + "…"
+
+
+_QUOTED = re.compile(r"""(["'`])([^"'`]{4,})\1""")
+_URI_PASSWORD = re.compile(r"(://[^:/@\s]+:)[^@\s]+(@)")
+
+
+def mask(text: str, value: str = "") -> str:
+    """A line with what could be a secret in it hidden: the value the tool found,
+    a password inside an address, and any quoted string of four or more characters."""
+    if value:
+        text = text.replace(value, "••••")
+    text = _URI_PASSWORD.sub(r"\1••••\2", text)
+    return _QUOTED.sub(lambda m: f"{m.group(1)}••••{m.group(1)}", text)
+
+
+def _location(path: str, line, snippet: str) -> dict:
+    return {"file": path, "start_line": int(line) if str(line or "").isdigit() else None, "end_line": None,
+            "snippet": snippet, "fix_before": None, "fix_after": None}
+
+
+# Where a value is almost always a made-up example: tests, fixtures, examples, documentation.
+_SAMPLE = re.compile(r"(^|/)(tests?|__tests__|spec|specs|fixtures?|mocks?|examples?|samples?|docs?|e2e)(/|$)"
+                     r"|\.(test|spec|integration\.test|e2e)\.[a-z0-9]+$|\.(md|mdx|rst|txt)$|\.env\.(example|sample|template)$|(^|/)\.env\.example$",
+                     re.IGNORECASE)
+
+
+def is_sample_place(path: str) -> bool:
+    return bool(_SAMPLE.search(path or ""))
+
+
+# Kingfisher's names for the kinds of secret, as a reader knows them. A kind not listed keeps the tool's name.
+SECRET_KINDS = {
+    "generic-credential-uri": "Credential URI (כתובת חיבור עם שם משתמש וסיסמה)",
+    "curl-auth-header": "Authorization header בפקודת curl",
+    "generic-api-key": "API key",
+    "generic-password": "password",
+    "generic-secret": "secret",
+    "jwt": "JWT token",
+    "private-key": "private key",
+}
+
+
+def _kind_name(name: str) -> str:
+    key = name.strip().lower().replace(" ", "-").replace("_", "-")
+    return SECRET_KINDS.get(key, name)
+
+
 # ── opengrep ──────────────────────────────────────────────────────────────────
 
 _OPENGREP_SEVERITY = {"CRITICAL": "critical", "ERROR": "high", "HIGH": "high", "WARNING": "medium", "MEDIUM": "medium", "INFO": "low", "LOW": "low"}
@@ -70,7 +146,9 @@ _OPENGREP_SEVERITY = {"CRITICAL": "critical", "ERROR": "high", "HIGH": "high", "
 
 def read_opengrep(data: dict, source: Path, target: str) -> list[dict]:
     """One finding per rule, with the places it matched: a rule that fires in
-    forty files is one thing to fix, not forty."""
+    forty files is one thing to fix, not forty. Each of the first places carries
+    its line of code. No Hebrew: the platform writes it from the message and the
+    lines, since what a rule means depends on the code it matched."""
     by_rule: dict[str, list[dict]] = {}
     for result in data.get("results") or []:
         if isinstance(result, dict) and result.get("check_id"):
@@ -80,26 +158,31 @@ def read_opengrep(data: dict, source: Path, target: str) -> list[dict]:
         extra = results[0].get("extra") or {}
         metadata = extra.get("metadata") or {}
         severity = _OPENGREP_SEVERITY.get(str(extra.get("severity", "")).upper(), "medium")
-        places = []
+        places, locations = [], []
+        secretish = any(word in rule.lower() for word in ("secret", "password", "credential", "token", "key"))
         for result in results:
+            path = _relative(result.get("path", ""), source)
             line = (result.get("start") or {}).get("line")
-            places.append(_relative(result.get("path", ""), source) + (f":{line}" if line else ""))
-        places = list(dict.fromkeys(places))
+            place = path + (f":{line}" if line else "")
+            if place in places:
+                continue
+            places.append(place)
+            if len(locations) < EXCERPTS:
+                text = str((result.get("extra") or {}).get("lines") or "").strip() or _line_of(source, path, line)
+                if text and text != "requires login":
+                    text = mask(text) if secretish else text
+                    locations.append(_location(path, line, _excerpt(text)))
         name = rule.split(".")[-1].replace("-", " ").replace("_", " ")
         message = " ".join(str(extra.get("message") or "").split())
         more = f" (and {len(places) - LOCATIONS_SHOWN} more)" if len(places) > LOCATIONS_SHOWN else ""
         listed = "\n".join(f"- {place}" for place in places[:LOCATIONS_SHOWN])
-        findings.append(_finding(
+        finding = _finding(
             "opengrep", (rule,), severity, f"{name} ({len(places)} place{'s' if len(places) != 1 else ''})",
             f"{message}\n\nRule: {rule}\nMatched in:\n{listed}{more}", str(metadata.get("fix") or metadata.get("remediation") or ""),
-            target, places[0] if places else "", _cwe(metadata.get("cwe")),
-            {
-                "title": f"דפוס קוד מסוכן: {name}",
-                "what": f"כלי סריקה מצא בקוד דפוס שמוכר כמסוכן, ב-{len(places)} {'מקום' if len(places) == 1 else 'מקומות'}.",
-                "why": "דפוס כזה מוביל לעיתים קרובות לחולשה אמיתית. הכלי מזהה את הדפוס ולא מוכיח שאפשר לנצל אותו, ולכן צריך שמפתח יבדוק.",
-                "todo": f"לבדוק את המקומות שברשימה ולתקן לפי ההסבר הטכני: {message}" if message else "לבדוק את המקומות שברשימה ולתקן.",
-            },
-        ))
+            target, places[0] if places else "", _cwe(metadata.get("cwe")), None,
+        )
+        finding["code_locations"] = locations
+        findings.append(finding)
     return findings
 
 
@@ -193,8 +276,11 @@ def _parse_json_or_lines(text: str):
 
 
 def read_kingfisher(data, source: Path, target: str) -> list[dict]:
-    """One finding per kind of secret and file. The value itself is not kept."""
-    findings: dict[tuple, dict] = {}
+    """One finding per kind of secret, with every place it was found, and the
+    places in tests, examples and documentation apart: there it is almost always
+    a made-up value, and saying "rotate it" about a sample would be wrong. A live
+    secret is never put with the samples. The value itself is not kept."""
+    groups: dict[tuple, dict] = {}
     for node in _walk(data):
         rule, found = node.get("rule"), node.get("finding")
         if not isinstance(rule, dict) or not isinstance(found, dict):
@@ -204,24 +290,60 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
         line = found.get("line") or found.get("start_line")
         status = str((found.get("validation") or {}).get("status") or "").lower()
         live = "active" in status and "inactive" not in status
-        key = (name, path)
-        if key in findings and not live:
-            continue
+        sample = is_sample_place(path) and not live
+        group = groups.setdefault((name, sample), {"name": name, "sample": sample, "live": False, "places": [], "locations": []})
+        group["live"] = group["live"] or live
         place = path + (f":{line}" if line else "")
-        findings[key] = _finding(
-            "kingfisher", key, "critical" if live else "high", f"{name} in {path or 'the repository'}" + (" (still active)" if live else ""),
-            f"A secret of the kind \"{name}\" is written in the code at {place or 'an unknown place'}. "
-            + ("The tool checked it against its service and it still works." if live else "The tool did not confirm that it still works."),
-            "Revoke the secret at the service that issued it, issue a new one, and keep it outside the repository (an environment variable or a secret manager). Removing the line is not enough: the value stays in the repository's history.",
-            target, place, "CWE-798",
-            {
-                "title": f"סוד שנשמר בקוד: {name}" + (" (עדיין פעיל)" if live else ""),
-                "what": f"בקובץ {path or 'במאגר'} כתוב סוד מהסוג {name}." + (" בדקנו אותו מול השירות שלו והוא עדיין עובד." if live else ""),
-                "why": "מי שרואה את הקוד, עובד, קבלן או מי שהמאגר דלף אליו, יכול להשתמש בסוד ולהיכנס לשירות בשמכם.",
-                "todo": "לבטל את הסוד בשירות שהנפיק אותו, להנפיק חדש ולשמור אותו מחוץ לקוד (משתנה סביבה או מנהל סודות). מחיקת השורה לא מספיקה: הערך נשאר בהיסטוריה של המאגר.",
-            },
-        )
-    return list(findings.values())
+        if place in group["places"]:
+            continue
+        group["places"].append(place)
+        if len(group["locations"]) < EXCERPTS:
+            text = _line_of(source, path, line)
+            if text:
+                group["locations"].append(_location(path, line, _excerpt(mask(text, str(found.get("snippet") or "")))))
+    findings = []
+    for group in groups.values():
+        name, places, live, sample = group["name"], group["places"], group["live"], group["sample"]
+        kind = _kind_name(name)
+        count = len(places)
+        files = len({place.rsplit(":", 1)[0] if place.rsplit(":", 1)[-1].isdigit() else place for place in places})
+        in_files = "בקובץ אחד" if files == 1 else f"ב-{files} קבצים"
+        listed = "\n".join(f"- {place}" for place in places[:LOCATIONS_SHOWN])
+        more = f" (and {count - LOCATIONS_SHOWN} more)" if count > LOCATIONS_SHOWN else ""
+        if sample:
+            severity = "low"
+            title_en = f"{name} in tests, examples or documentation ({count})"
+            description = (f"Values of the kind \"{name}\" appear in tests, examples or documentation. They look like sample values, "
+                           f"not credentials in use; confirm that none of them is real.\nFound in:\n{listed}{more}")
+            remediation = "Confirm each value is a placeholder. A real one must be revoked, replaced, and moved out of the repository."
+            he = {
+                "title": f"ערכי התחברות לדוגמה בקבצי בדיקות ותיעוד ({kind})",
+                "what": f"מצאנו {count if count > 1 else 'ערך אחד'}{' ערכים' if count > 1 else ''} מסוג {kind} {in_files} של בדיקות, דוגמאות או תיעוד. "
+                        "לפי המיקום והתוכן הם נראים כמו ערכים לדוגמה ולא כמו secrets שבשימוש.",
+                "why": "ערך לדוגמה לא מסכן את העסק. הסיכון הוא רק אם אחד מהם הוא בעצם סיסמה אמיתית שהועתקה לשם, ואז כל מי שרואה את הקוד יכול להשתמש בה.",
+                "todo": "לעבור על המקומות שברשימה ולוודא שכולם ערכים מומצאים. אם אחד מהם אמיתי: לבטל אותו בשירות שהנפיק אותו, להנפיק חדש ולשמור אותו מחוץ לקוד.",
+            }
+        else:
+            severity = "critical" if live else "high"
+            title_en = f"{name} in the code ({count})" + (" (still active)" if live else "")
+            description = (f"A secret of the kind \"{name}\" is written in the code. "
+                           + ("The tool checked it against its service and it still works." if live else "The tool did not confirm that it still works.")
+                           + f"\nFound in:\n{listed}{more}")
+            remediation = ("Revoke the secret at the service that issued it, issue a new one, and keep it outside the repository "
+                           "(an environment variable or a secret manager). Removing the line is not enough: the value stays in the repository's history.")
+            he = {
+                "title": f"secret מסוג {kind} שמור בקוד" + (" ועדיין פעיל" if live else ""),
+                "what": f"בקוד עצמו, {in_files}, כתוב secret מסוג {kind} ({'מקום אחד' if count == 1 else f'{count} מקומות'})."
+                        + (" בדקנו אותו מול השירות שהנפיק אותו, והוא עדיין עובד." if live else " לא בדקנו אם הוא עדיין עובד."),
+                "why": "כל מי שיש לו גישה לקוד, עובד, קבלן או מי שהמאגר דלף אליו, יכול להשתמש ב-secret ולהיכנס לשירות בשמכם.",
+                "todo": "לבטל את ה-secret בשירות שהנפיק אותו, להנפיק חדש ולשמור אותו מחוץ לקוד (משתנה סביבה או secret manager). "
+                        "מחיקת השורה לא מספיקה: הערך נשאר בהיסטוריה של המאגר.",
+            }
+        finding = _finding("kingfisher", (name, "sample" if sample else "code"), severity, title_en, description, remediation,
+                           target, places[0] if places else "", "CWE-798", he)
+        finding["code_locations"] = group["locations"]
+        findings.append(finding)
+    return findings
 
 
 # ── running them ──────────────────────────────────────────────────────────────

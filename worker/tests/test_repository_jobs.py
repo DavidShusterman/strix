@@ -371,8 +371,27 @@ class Tools(unittest.TestCase):
         self.assertIn("- app/orders.py:30", sql["description"])
         self.assertEqual(sql["source"], "opengrep")
         self.assertEqual(found[1]["severity"], "medium")
-        self.assertIn("דפוס קוד מסוכן", sql["he"]["title"])
+        # What a rule means depends on the code: the platform writes its Hebrew, not a fixed sentence here.
+        self.assertNotIn("he", sql)
         self.assertEqual(code_tools.read_opengrep({}, self.SRC, self.TARGET), [])
+
+    def test_each_place_carries_its_line_of_code(self):
+        import code_tools
+        data = {"results": [
+            {"check_id": "x.sql-string-format", "path": "/workspace/source/app/db.py", "start": {"line": 7},
+             "extra": {"severity": "ERROR", "message": "SQL.", "lines": "    cur.execute(f\"SELECT * FROM users WHERE id={uid}\")"}},
+            {"check_id": "x.hardcoded-secret-assignment", "path": "/workspace/source/app/cfg.py", "start": {"line": 2},
+             "extra": {"severity": "WARNING", "message": "Secret.", "lines": "API_TOKEN = \"sk_live_abcdef123456\""}},
+        ]}
+        found = {f["source"] + f["title"]: f for f in code_tools.read_opengrep(data, self.SRC, self.TARGET)}
+        sql = next(f for f in found.values() if "sql" in f["title"])
+        self.assertEqual(sql["code_locations"][0]["file"], "app/db.py")
+        self.assertEqual(sql["code_locations"][0]["start_line"], 7)
+        self.assertIn("SELECT * FROM users", sql["code_locations"][0]["snippet"])
+        secret = next(f for f in found.values() if "secret" in f["title"])
+        # A rule about secrets shows its line with the value hidden.
+        self.assertNotIn("sk_live_abcdef123456", json.dumps(secret))
+        self.assertIn("API_TOKEN", secret["code_locations"][0]["snippet"])
 
     def test_osv_is_one_finding_per_library_and_advisory_with_the_fixed_version(self):
         import code_tools
@@ -414,9 +433,36 @@ class Tools(unittest.TestCase):
         self.assertIn("עדיין פעיל", live["he"]["title"])
         self.assertEqual(next(f for f in found if "Generic" in f["title"])["severity"], "high")
         self.assertNotIn(value, json.dumps(found))
+        # The word stays in English, as a professional reads it.
+        self.assertIn("secret", live["he"]["title"])
         # One JSON object a line is read too.
         lines = "\n".join(json.dumps(row) for row in data)
         self.assertEqual(len(code_tools.read_kingfisher(code_tools._parse_json_or_lines(lines), self.SRC, self.TARGET)), 2)
+
+    def test_a_secret_in_tests_and_docs_is_a_sample_to_confirm_one_finding_for_all_its_places(self):
+        import code_tools
+        rule = {"name": "generic-credential-uri"}
+        data = [{"rule": rule, "finding": {"snippet": "postgres://u:p@localhost/db", "path": f"/workspace/source/{path}", "line": 3,
+                                           "validation": {"status": "Not Attempted"}}}
+                for path in (".env.example", "apps/api/src/config.test.ts", "docs/api.he.md", "packages/q/src/clock.integration.test.ts")]
+        data.append({"rule": rule, "finding": {"snippet": "postgres://admin:hunter2@db.prod/x", "path": "/workspace/source/apps/api/src/db.ts", "line": 9,
+                                               "validation": {"status": "Not Attempted"}}})
+        found = code_tools.read_kingfisher(data, self.SRC, self.TARGET)
+        self.assertEqual(len(found), 2)
+        sample = next(f for f in found if f["severity"] == "low")
+        real = next(f for f in found if f["severity"] == "high")
+        self.assertIn("לדוגמה", sample["he"]["title"])
+        self.assertIn("(4)", sample["title"])
+        self.assertIn("Credential URI", real["he"]["title"])
+        self.assertEqual(real["asset"], self.TARGET + ":apps/api/src/db.ts:9")
+
+    def test_the_line_shown_hides_the_secret(self):
+        import code_tools
+        line = 'DATABASE_URL="postgres://admin:hunter2@db.prod:5432/app"'
+        masked = code_tools.mask(line, "postgres://admin:hunter2@db.prod:5432/app")
+        self.assertNotIn("hunter2", masked)
+        self.assertIn("DATABASE_URL", masked)
+        self.assertNotIn("hunter2", code_tools.mask("url = postgres://admin:hunter2@db/x"))
 
     def test_a_run_uses_what_is_installed_and_says_what_each_tool_did(self):
         import code_tools
