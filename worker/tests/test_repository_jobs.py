@@ -456,6 +456,15 @@ class Tools(unittest.TestCase):
         self.assertIn("Credential URI", real["he"]["title"])
         self.assertEqual(real["asset"], self.TARGET + ":apps/api/src/db.ts:9")
 
+    def test_a_rule_that_only_matches_tests_is_low(self):
+        import code_tools
+        data = {"results": [{"check_id": "x.session-hardcoded-secret", "path": f"/workspace/source/{path}", "start": {"line": 1},
+                             "extra": {"severity": "ERROR", "message": "Hardcoded session secret.", "lines": "secret: 'x'"}}
+                            for path in ("api/src/auth.test.ts", "e2e/tests/login.spec.ts")]}
+        found = code_tools.read_opengrep(data, self.SRC, self.TARGET)[0]
+        self.assertEqual(found["severity"], "low")
+        self.assertIn("tests, examples or documentation", found["description"])
+
     def test_a_credential_for_the_developers_own_machine_is_a_sample(self):
         import code_tools
         rule = {"name": "generic-credential-uri"}

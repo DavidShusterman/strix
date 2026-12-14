@@ -184,6 +184,11 @@ def read_opengrep(data: dict, source: Path, target: str) -> list[dict]:
                     locations.append(_location(path, line, _excerpt(text)))
         name = rule.split(".")[-1].replace("-", " ").replace("_", " ")
         message = " ".join(str(extra.get("message") or "").split())
+        # Only in tests, examples or documentation: worth a look, not urgent, and said so to whoever writes its Hebrew.
+        only_samples = bool(places) and all(is_sample_place(place.rsplit(":", 1)[0]) for place in places)
+        if only_samples:
+            severity = "low"
+            message = (message + " " if message else "") + "All matches are in tests, examples or documentation, not in code that runs in production."
         more = f" (and {len(places) - LOCATIONS_SHOWN} more)" if len(places) > LOCATIONS_SHOWN else ""
         listed = "\n".join(f"- {place}" for place in places[:LOCATIONS_SHOWN])
         finding = _finding(
@@ -316,7 +321,7 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
     for group in groups.values():
         name, places, live, sample = group["name"], group["places"], group["live"], group["sample"]
         kind, gloss = _kind_name(name)
-        kind_said = f"{kind} ({gloss})" if gloss else kind
+        kind_said = f"{kind}, {gloss}," if gloss else kind
         count = len(places)
         files = len({place.rsplit(":", 1)[0] if place.rsplit(":", 1)[-1].isdigit() else place for place in places})
         in_files = "בקובץ אחד" if files == 1 else f"ב-{files} קבצים"
@@ -330,7 +335,7 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
             remediation = "Confirm each value is a placeholder. A real one must be revoked, replaced, and moved out of the repository."
             he = {
                 "title": f"ערכי התחברות לדוגמה בקבצי בדיקות ותיעוד ({kind})",
-                "what": f"מצאנו {count if count > 1 else 'ערך אחד'}{' ערכים' if count > 1 else ''} מסוג {kind_said}, {in_files}, "
+                "what": f"מצאנו {count if count > 1 else 'ערך אחד'}{' ערכים' if count > 1 else ''} מסוג {kind_said} {in_files}, "
                         "בקבצי בדיקות, דוגמאות, תיעוד או הגדרות לסביבת פיתוח מקומית (localhost). "
                         "לפי המיקום והתוכן הם נראים כמו ערכים לדוגמה ולא כמו secrets שבשימוש.",
                 "why": "ערך לדוגמה לא מסכן את העסק. הסיכון הוא רק אם אחד מהם הוא בעצם סיסמה אמיתית שהועתקה לשם, ואז כל מי שרואה את הקוד יכול להשתמש בה.",
@@ -346,7 +351,7 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
                            "(an environment variable or a secret manager). Removing the line is not enough: the value stays in the repository's history.")
             he = {
                 "title": f"secret מסוג {kind} שמור בקוד" + (" ועדיין פעיל" if live else ""),
-                "what": f"בקוד עצמו, {in_files}, כתוב secret מסוג {kind_said} ({'מקום אחד' if count == 1 else f'{count} מקומות'})."
+                "what": f"בקוד עצמו, {in_files}, כתוב secret מסוג {kind_said} {'במקום אחד' if count == 1 else f'ב-{count} מקומות'}."
                         + (" בדקנו אותו מול השירות שהנפיק אותו, והוא עדיין עובד." if live else " לא בדקנו אם הוא עדיין עובד."),
                 "why": "כל מי שיש לו גישה לקוד, עובד, קבלן או מי שהמאגר דלף אליו, יכול להשתמש ב-secret ולהיכנס לשירות בשמכם.",
                 "todo": "לבטל את ה-secret בשירות שהנפיק אותו, להנפיק חדש ולשמור אותו מחוץ לקוד (משתנה סביבה או secret manager). "
