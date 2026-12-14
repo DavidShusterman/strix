@@ -284,6 +284,67 @@ class Model(unittest.TestCase):
             server.validate(self._body(model="z-ai/glm-5.3"))
 
 
+HEAD = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"    # octocat/Hello-World, master
+PARENT = "553c2077f0edc3d5dc5d17262f6aa498e69d6f8e"  # the commit before it: README differs
+
+
+class Changes(unittest.TestCase):
+    """A review that names the commit of the last one reads only what changed since."""
+
+    def run_job(self, **over):
+        job = server.Job(server.validate(body(**over)))
+        server.run_job(job)
+        return job
+
+    def test_a_review_says_which_commit_it_read(self):
+        job = self.run_job()
+        self.assertEqual(job.commit, HEAD)
+        self.assertEqual(job.scope, "full")
+        self.assertEqual(job.as_dict()["commit"], HEAD)
+
+    def test_no_new_commit_means_no_run_and_no_cost(self):
+        job = self.run_job(baseCommit=HEAD)
+        self.assertEqual(job.status, "completed", job.detail)
+        self.assertEqual(job.scope, "unchanged")
+        self.assertIn("no new commits", job.detail)
+        self.assertEqual(job.cost, 0.0)
+        self.assertEqual(job.findings, [])
+        # Strix never started, and the clone is gone all the same.
+        self.assertFalse((job.dir / "strix_runs").exists())
+        self.assertFalse((job.dir / "source").exists())
+
+    def test_new_commits_narrow_the_review_to_the_changed_files(self):
+        job = self.run_job(baseCommit=PARENT)
+        self.assertEqual(job.status, "completed", job.detail)
+        self.assertEqual(job.scope, "changes")
+        self.assertEqual(job.changed, ["README"])
+        seen = json.loads((job.dir / "strix_runs/run1/seen.json").read_text())
+        instruction = seen["args"][seen["args"].index("--instruction") + 1]
+        self.assertIn("Review only what changed", instruction)
+        self.assertIn("- README", instruction)
+        self.assertIn(PARENT[:12], instruction)
+        self.assertNotIn(".git", seen["files"])
+        self.assertEqual(job.as_dict()["changedFiles"], 1)
+
+    def test_a_commit_that_is_gone_means_a_full_review(self):
+        job = self.run_job(baseCommit="0123456789abcdef0123456789abcdef01234567")
+        self.assertEqual(job.status, "completed", job.detail)
+        self.assertEqual(job.scope, "full")
+        seen = json.loads((job.dir / "strix_runs/run1/seen.json").read_text())
+        self.assertNotIn("Review only what changed", seen["args"][seen["args"].index("--instruction") + 1])
+
+    def test_what_is_not_a_commit_id_is_refused(self):
+        for bad in ("HEAD", "7fd1a60", HEAD.upper(), HEAD + "0", 7, "main; rm -rf /"):
+            with self.assertRaises(server.Refused, msg=repr(bad)):
+                server.validate(body(baseCommit=bad))
+
+    def test_text_pictures_and_lock_files_are_not_code(self):
+        self.assertEqual(
+            server.reviewable(["README.md", "docs/guide.MDX", "public/logo.png", "pnpm-lock.yaml", "apps/web/package-lock.json",
+                               "LICENSE", "src/app.ts", "Dockerfile", "apps/web/package.json", ".github/workflows/ci.yml", ""]),
+            ["src/app.ts", "Dockerfile", "apps/web/package.json", ".github/workflows/ci.yml"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

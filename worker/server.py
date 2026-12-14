@@ -200,6 +200,9 @@ def validate(body: dict) -> dict:
         token = body.get("cloneToken") or ""
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{0,400}", token):
             raise Refused("cloneToken is not a token")
+        base = body.get("baseCommit")
+        if base is not None and (not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)):
+            raise Refused("baseCommit must be a full commit id (40 hex characters)")
         host, scheme, port = "github.com", "https", 443
     else:
         if "://" not in target:
@@ -243,6 +246,7 @@ def validate(body: dict) -> dict:
 
     return {"kind": kind, "target": target, "host": host, "scheme": scheme, "port": port,
             "authorization": auth, "budget": budget, "minutes": minutes, "mode": mode, "model": model,
+            "baseCommit": body.get("baseCommit") if kind == "repository" else None,
             "cloneToken": token}
 
 
@@ -258,6 +262,12 @@ class Job:
         self.ended: float | None = None
         self.cost: float | None = None
         self.usage: dict = {}
+        # A code review: the commit that was read, and what it was narrowed to.
+        # scope: "full" the whole repository, "changes" the files changed since
+        # baseCommit, "unchanged" nothing to review (Strix did not run).
+        self.commit: str | None = None
+        self.scope: str | None = None
+        self.changed: list[str] = []
         self.findings: list[dict] = []
         self.proc: subprocess.Popen | None = None
         self._stop = threading.Event()
@@ -271,6 +281,8 @@ class Job:
             "maxBudgetUsd": self.spec["budget"], "maxMinutes": self.spec["minutes"],
             "startedAt": datetime.fromtimestamp(self.started, timezone.utc).isoformat(),
             "endedAt": datetime.fromtimestamp(self.ended, timezone.utc).isoformat() if self.ended else None,
+            "commit": self.commit, "baseCommit": self.spec.get("baseCommit"),
+            "scope": self.scope, "changedFiles": len(self.changed),
             "costUsd": self.cost, "usage": self.usage, "findingsCount": len(self.findings),
             "findings": self.findings,
         }
@@ -290,9 +302,56 @@ def _code_scope(slug: str) -> str:
             "found in the code.")
 
 
+# Files whose change gives a code review nothing to read: text, pictures, fonts,
+# media, and the lock files that a dependency scan covers, not a reading model.
+_NOT_CODE = re.compile(
+    r"(\.(md|mdx|markdown|txt|rst|adoc|png|jpe?g|gif|webp|avif|svg|ico|bmp|pdf|woff2?|ttf|otf|eot|mp[34]|mov|webm|wav|zip|gz|map|snap|lock)"
+    r"|(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|LICENSE|LICENCE|CHANGELOG|\.gitignore|\.gitattributes|\.editorconfig))$",
+    re.IGNORECASE)
+# Past this many changed files a list stops narrowing anything: review it all.
+MAX_CHANGED_FILES = 150
+
+
+def reviewable(paths: list[str]) -> list[str]:
+    """The changed files a code review should read."""
+    return [p for p in paths if p and not _NOT_CODE.search(p)]
+
+
+def _changes_scope(slug: str, base: str, files: list[str]) -> str:
+    listed = "\n".join(f"- {f}" for f in files)
+    return (_code_scope(slug) + f" This repository was already reviewed at commit {base[:12]}. Review only what "
+            "changed since then: the files listed below. Read any other file only as far as needed to understand "
+            "how the changed code is reached and used, and report only weaknesses that are in the changed files "
+            f"or are created by the change.\nChanged files:\n{listed}")
+
+
+def _git(args: list[str], cwd: Path, env: dict, timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def _since(dest: Path, env: dict, base: str, head: str) -> list[str] | None:
+    """The files that differ between the last reviewed commit and this one
+    (added or changed; a deleted file has nothing left to read). None when that
+    cannot be known: the old commit is gone (a rewritten history) or git failed."""
+    if base == head:
+        return []
+    try:
+        if _git(["fetch", "--depth=1", "origin", base], dest, env, 300).returncode != 0:
+            return None
+        diff = _git(["diff", "--name-only", "--no-renames", "--diff-filter=AM", base, head], dest, env)
+    except subprocess.TimeoutExpired:
+        return None
+    if diff.returncode != 0:
+        return None
+    return [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+
+
 def _clone(job: Job) -> Path:
     """Shallow-clone the repository into the job folder. The token, when there is
-    one, goes to git through the environment, so it is in no command line."""
+    one, goes to git through the environment, so it is in no command line.
+
+    Also notes which commit was cloned and, when the request names the commit of
+    the last review, which files changed since (job.scope, job.changed)."""
     dest = job.dir / "source"
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     token = job.spec.pop("cloneToken", "")
@@ -310,7 +369,25 @@ def _clone(job: Job) -> Path:
         # git's own message can quote the address but never the header; keep one line.
         last = (done.stderr.strip().splitlines() or ["no message"])[-1]
         raise RuntimeError(f"could not clone the repository: {last[:200]}")
-    shutil.rmtree(dest / ".git", ignore_errors=True)
+    try:
+        head = _git(["rev-parse", "HEAD"], dest, env).stdout.strip()
+        job.commit = head if re.fullmatch(r"[0-9a-f]{40}", head) else None
+        base = job.spec.get("baseCommit")
+        job.scope = "full"
+        if base and job.commit:
+            changed = _since(dest, env, base, job.commit)
+            if changed is not None:
+                job.changed = reviewable(changed)
+                if not job.changed:
+                    job.scope = "unchanged"
+                    job.detail = ("no new commits since the last review" if not changed
+                                  else f"{len(changed)} files changed since the last review, none of them code")
+                elif len(job.changed) <= MAX_CHANGED_FILES:
+                    job.scope = "changes"
+    except (OSError, subprocess.TimeoutExpired):
+        job.scope = "full"
+    finally:
+        shutil.rmtree(dest / ".git", ignore_errors=True)
     return dest
 
 
@@ -499,9 +576,15 @@ def run_job(job: Job) -> None:
     try:
         if spec["kind"] == "repository":
             source = _clone(job)
+            if job.scope == "unchanged":
+                # Nothing to read since the last review: no model is called, nothing is spent.
+                job.status, job.cost = "completed", 0.0
+                return
             slug = spec["target"].split("github.com/", 1)[1]
+            instruction = (_changes_scope(slug, spec["baseCommit"], job.changed) if job.scope == "changes"
+                           else _code_scope(slug))
             cmd = [STRIX_BIN, "-n", "-t", str(source), "-m", spec["mode"],
-                   "--max-budget", str(spec["budget"]), "--instruction", _code_scope(slug)]
+                   "--max-budget", str(spec["budget"]), "--instruction", instruction]
         else:
             cmd = [STRIX_BIN, "-n", "-t", spec["target"], "-m", spec["mode"],
                    "--max-budget", str(spec["budget"]), "--instruction", _scope(spec["target"])]
