@@ -59,6 +59,34 @@ WATCHDOG_SECONDS = 30
 WATCHDOG_FAILS = 3
 
 
+# An OpenRouter model id: vendor/name, with an optional :variant.
+MODEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,48}/[a-z0-9][a-z0-9._-]{0,78}(:[a-z0-9-]{1,20})?")
+
+
+def model_of(spec: dict) -> str:
+    """The OpenRouter model a job runs on: its own choice, else the worker's."""
+    return spec.get("model") or os.environ.get("STRIX_LLM", "").removeprefix("openrouter/")
+
+
+def model_env(spec: dict, env: dict) -> dict:
+    """What a job's own model changes in Strix's environment. The worker's
+    LLM_EXTRA_BODY pins its default model to one provider; another model is
+    not necessarily served there, so that pin is dropped and everything else
+    stays: above all the zero-data-retention rule, which a job cannot lift."""
+    model = spec.get("model")
+    if not model or f"openrouter/{model}" == env.get("STRIX_LLM"):
+        return {}
+    out = {"STRIX_LLM": f"openrouter/{model}"}
+    try:
+        extra = json.loads(env.get("LLM_EXTRA_BODY") or "{}")
+    except ValueError:
+        extra = {}
+    if isinstance(extra, dict) and isinstance(extra.get("provider"), dict):
+        provider = {k: v for k, v in extra["provider"].items() if k not in ("only", "order")}
+        out["LLM_EXTRA_BODY"] = json.dumps({**extra, "provider": provider})
+    return out
+
+
 class Refused(Exception):
     """A job that must not start. The message is safe to return to the caller."""
 
@@ -165,6 +193,13 @@ def validate(body: dict) -> dict:
         if not _authorises(auth, host):
             raise Refused(f"the authorisation does not name {host}")
 
+    model = body.get("model")
+    if model is not None:
+        if not isinstance(model, str) or not MODEL_RE.fullmatch(model):
+            raise Refused("model must be an OpenRouter model id, like vendor/model-name")
+        if not os.environ.get("STRIX_LLM", "").startswith("openrouter/"):
+            raise Refused("this worker is not set up for OpenRouter, so a job cannot choose its model")
+
     budget = body.get("budgetUsd")
     try:
         budget = float(budget)
@@ -192,7 +227,7 @@ def validate(body: dict) -> dict:
             raise Refused(f"{target} does not answer; nothing was tested")
 
     return {"kind": kind, "target": target, "host": host, "scheme": scheme, "port": port,
-            "authorization": auth, "budget": budget, "minutes": minutes, "mode": mode,
+            "authorization": auth, "budget": budget, "minutes": minutes, "mode": mode, "model": model,
             "cloneToken": token}
 
 
@@ -216,6 +251,7 @@ class Job:
             "jobId": self.id, "status": self.status, "detail": self.detail,
             "kind": self.spec["kind"],
             "target": self.spec["target"], "mode": self.spec["mode"],
+            "model": model_of(self.spec),
             "maxBudgetUsd": self.spec["budget"], "maxMinutes": self.spec["minutes"],
             "startedAt": datetime.fromtimestamp(self.started, timezone.utc).isoformat(),
             "endedAt": datetime.fromtimestamp(self.ended, timezone.utc).isoformat() if self.ended else None,
@@ -439,6 +475,7 @@ def run_job(job: Job) -> None:
     spec = job.spec
     (job.dir / "authorization.txt").write_text(spec["authorization"])
     env = dict(os.environ, STRIX_RUNTIME_BACKEND="local", STRIX_DISABLE_PROXY="1")
+    env.update(model_env(spec, env))
     log = (job.dir / "strix.log").open("w")
     watch = threading.Thread(target=_watchdog, args=(job,), daemon=True)
     try:

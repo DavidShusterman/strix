@@ -210,6 +210,61 @@ class Credit(unittest.TestCase):
         self.assertTrue(said.startswith("litellm.exceptions.APIError: OpenrouterException"), said)
 
 
+class Model(unittest.TestCase):
+    """A job may choose its OpenRouter model; the privacy rule stays the worker's."""
+
+    ENV = {"STRIX_LLM": "openrouter/z-ai/glm-5.3",
+           "LLM_EXTRA_BODY": json.dumps({"provider": {"only": ["fireworks"], "zdr": True, "data_collection": "deny"}})}
+
+    def setUp(self):
+        self._env = {k: os.environ.get(k) for k in self.ENV}
+        os.environ.update(self.ENV)
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _body(self, **more):
+        return {"kind": "repository", "target": "https://github.com/octocat/Hello-World",
+                "authorization": "Review of octocat/Hello-World, authorised by its owner.",
+                "budgetUsd": 1, "minutes": 5, **more}
+
+    def test_no_model_means_the_workers_own(self):
+        import server
+        spec = server.validate(self._body())
+        self.assertIsNone(spec["model"])
+        self.assertEqual(server.model_env(spec, dict(os.environ)), {})
+        self.assertEqual(server.model_of(spec), "z-ai/glm-5.3")
+
+    def test_the_workers_own_model_by_name_changes_nothing(self):
+        import server
+        spec = server.validate(self._body(model="z-ai/glm-5.3"))
+        self.assertEqual(server.model_env(spec, dict(os.environ)), {})
+
+    def test_another_model_drops_the_provider_pin_and_keeps_zero_retention(self):
+        import server
+        spec = server.validate(self._body(model="deepseek/deepseek-v4:nitro"))
+        changed = server.model_env(spec, dict(os.environ))
+        self.assertEqual(changed["STRIX_LLM"], "openrouter/deepseek/deepseek-v4:nitro")
+        self.assertEqual(json.loads(changed["LLM_EXTRA_BODY"]), {"provider": {"zdr": True, "data_collection": "deny"}})
+        self.assertEqual(server.model_of(spec), "deepseek/deepseek-v4:nitro")
+
+    def test_what_is_not_a_model_id_is_refused(self):
+        import server
+        for bad in ("glm", "z-ai/glm 5", "../../etc", "a/b;rm -rf", "openrouter/z-ai/glm-5.3", 7, "", "A/B"):
+            with self.assertRaises(server.Refused, msg=repr(bad)):
+                server.validate(self._body(model=bad))
+
+    def test_a_worker_on_another_provider_lets_no_job_choose(self):
+        import server
+        os.environ["STRIX_LLM"] = "anthropic/claude"
+        with self.assertRaises(server.Refused):
+            server.validate(self._body(model="z-ai/glm-5.3"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
