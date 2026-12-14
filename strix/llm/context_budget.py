@@ -64,10 +64,8 @@ def _model_info(model: str) -> dict[str, int]:
 
 def context_window(model: str) -> int:
     """Input token capacity for ``model`` (configured fallback when unmapped)."""
-    context = load_settings().context
-    window = _model_info(model)["max_input_tokens"] or context.fallback_context_tokens
-    # STRIX_CONTEXT_MAX_TOKENS: never more than this, so history is compacted sooner.
-    return min(window, context.max_context_tokens) if context.max_context_tokens else window
+    resolved = _model_info(model)["max_input_tokens"]
+    return resolved or load_settings().context.fallback_context_tokens
 
 
 def output_limit(model: str) -> int:

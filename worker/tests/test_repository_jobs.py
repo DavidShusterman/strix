@@ -28,7 +28,6 @@ run = Path("strix_runs/run1"); run.mkdir(parents=True)
 (run / "seen.json").write_text(json.dumps({
     "args": args, "files": sorted(os.listdir(target)) if os.path.isdir(target) else None,
     "env": {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")},
-    "context": os.environ.get("STRIX_CONTEXT_MAX_TOKENS"),
 }))
 (run / "vulnerabilities.json").write_text(json.dumps([{
     "id": "v1", "severity": "HIGH", "title": "SQL injection", "description": "d", "cwe": "89",
@@ -117,8 +116,6 @@ class Runs(unittest.TestCase):
         self.assertEqual(seen["args"][seen["args"].index("-t") + 1], str(job.dir / "source"))
         # Strix never receives git's credentials.
         self.assertEqual(seen["env"], {})
-        # No ceiling on its context unless the operator set one.
-        self.assertIsNone(seen["context"])
         finding = job.findings[0]
         self.assertEqual(finding["asset"], REPO + ":app/db.py:7")
         self.assertEqual(finding["asset_type"], "code")

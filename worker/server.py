@@ -76,9 +76,6 @@ def model_of(spec: dict) -> str:
 MAX_OUTPUT_TOKENS = int(os.environ.get("PENTEST_MAX_OUTPUT_TOKENS", "32000"))
 
 
-CONTEXT_MAX_TOKENS = int(os.environ.get("PENTEST_CONTEXT_MAX_TOKENS", "0"))
-
-
 def model_env(spec: dict, env: dict) -> dict:
     """What a job changes in Strix's environment: the request body every model
     call carries, and the model itself when the job chose one.
@@ -576,11 +573,6 @@ def run_job(job: Job) -> None:
     (job.dir / "authorization.txt").write_text(spec["authorization"])
     env = dict(os.environ, STRIX_RUNTIME_BACKEND="local", STRIX_DISABLE_PROXY="1")
     env.update(model_env(spec, env))
-    # A ceiling on the context Strix fills, only when the operator set one. Measured on one full review at
-    # 120,000: the same 73 million input tokens and the same price as without it, in twice the time, so it
-    # is not on by default.
-    if CONTEXT_MAX_TOKENS:
-        env.setdefault("STRIX_CONTEXT_MAX_TOKENS", str(CONTEXT_MAX_TOKENS))
     log = (job.dir / "strix.log").open("w")
     watch = threading.Thread(target=_watchdog, args=(job,), daemon=True)
     try:

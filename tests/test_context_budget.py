@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from strix.config import loader
 from strix.config import load_settings
 from strix.llm import context_budget
 
@@ -50,23 +49,6 @@ def test_context_window_unmapped_uses_fallback(monkeypatch: pytest.MonkeyPatch) 
     expected = load_settings().context.fallback_context_tokens
     assert context_budget.context_window("totally-made-up-model") == expected
     context_budget._model_info.cache_clear()
-
-
-def test_context_window_is_capped_by_the_configured_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
-    context_budget._model_info.cache_clear()
-    monkeypatch.setattr("litellm.get_model_info", lambda _model: {"max_input_tokens": 1_000_000})
-    try:
-        assert context_budget.context_window("some-large-model") == 1_000_000
-        monkeypatch.setenv("STRIX_CONTEXT_MAX_TOKENS", "120000")
-        monkeypatch.setattr(loader, "_cached", None)  # settings are memoized; read the env again
-        assert context_budget.context_window("some-large-model") == 120_000
-        # A model smaller than the ceiling keeps its own window.
-        monkeypatch.setattr("litellm.get_model_info", lambda _model: {"max_input_tokens": 64_000})
-        context_budget._model_info.cache_clear()
-        assert context_budget.context_window("some-small-model") == 64_000
-    finally:
-        context_budget._model_info.cache_clear()
-        loader._cached = None
 
 
 def test_count_tokens_fallback_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
