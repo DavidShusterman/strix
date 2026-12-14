@@ -189,13 +189,17 @@ class Credit(unittest.TestCase):
         self.assertIsNone(server.credit_left(self._answers({"total_credits": 1, "total_usage": 1}, {})))
         server.check_credit({"budget": 5.0}, None)
 
-    def test_a_cap_above_what_is_left_is_refused_with_the_numbers(self):
+    def test_a_job_needs_its_cap_and_the_reserve_and_is_refused_with_the_numbers(self):
         import server
         with self.assertRaises(server.Refused) as caught:
-            server.check_credit({"budget": 5.0}, 2.79)
-        self.assertIn("$2.79", str(caught.exception))
-        self.assertIn("$5 cap", str(caught.exception))
-        server.check_credit({"budget": 2.0}, 2.79)
+            server.check_credit({"budget": 5.0}, 7.5, reserve=5)
+        self.assertIn("$7.50", str(caught.exception))
+        self.assertIn("needs $10", str(caught.exception))
+        # The cap alone is not enough: both runs that died had more than nothing left.
+        with self.assertRaises(server.Refused):
+            server.check_credit({"budget": 2.0}, 2.79, reserve=5)
+        server.check_credit({"budget": 5.0}, 10.0, reserve=5)
+        server.check_credit({"budget": 2.0}, 2.79, reserve=0)
 
     def test_a_traceback_is_reported_by_its_error_line(self):
         import server

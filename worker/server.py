@@ -416,14 +416,23 @@ def credit_left(get=_get_json) -> float | None:
     return min(found) if found else None
 
 
-def check_credit(spec: dict, left: float | None) -> None:
-    """A job whose budget cap the model account cannot cover is refused before it
-    starts. The provider holds back the price of every request in flight, so a
-    run with less than its cap available dies part-way, having spent money on
-    nothing: that happened twice before this check."""
-    if left is not None and left < spec["budget"]:
-        raise Refused(f"the model account has ${max(left, 0):.2f} of credit left, less than this job's "
-                      f"${spec['budget']:g} cap; add credit at the model provider or lower the cap")
+# The provider holds back the price of every request in flight (their full
+# output allowance), so a run needs more than its cap on the account. The two
+# runs that died had $4.10 and $2.79 left at the moment they were refused.
+CREDIT_RESERVE_USD = float(os.environ.get("PENTEST_CREDIT_RESERVE_USD", "5"))
+
+
+def check_credit(spec: dict, left: float | None, reserve: float | None = None) -> None:
+    """A job the model account cannot cover is refused before it starts: it
+    needs its budget cap plus the reserve the provider holds for requests in
+    flight. With less, a run dies part-way, having spent money on nothing:
+    that happened twice before this check."""
+    reserve = CREDIT_RESERVE_USD if reserve is None else reserve
+    need = spec["budget"] + reserve
+    if left is not None and left < need:
+        raise Refused(f"the model account has ${max(left, 0):.2f} of credit left; this job needs ${need:g} "
+                      f"(its ${spec['budget']:g} cap and ${reserve:g} the provider holds for requests in flight). "
+                      f"Add credit at the model provider or lower the cap")
 
 
 def run_job(job: Job) -> None:
