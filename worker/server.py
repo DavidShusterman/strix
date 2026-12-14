@@ -68,22 +68,37 @@ def model_of(spec: dict) -> str:
     return spec.get("model") or os.environ.get("STRIX_LLM", "").removeprefix("openrouter/")
 
 
+# Strix sends no output limit of its own, and the model's is close to a
+# million tokens. The provider holds back the price of a request's full output
+# allowance while it is in flight (about $4 a request at that size), so two or
+# three parallel requests emptied a $12 account and the run died. A real answer
+# is a few thousand tokens.
+MAX_OUTPUT_TOKENS = int(os.environ.get("PENTEST_MAX_OUTPUT_TOKENS", "32000"))
+
+
 def model_env(spec: dict, env: dict) -> dict:
-    """What a job's own model changes in Strix's environment. The worker's
-    LLM_EXTRA_BODY pins its default model to one provider; another model is
-    not necessarily served there, so that pin is dropped and everything else
+    """What a job changes in Strix's environment: the request body every model
+    call carries, and the model itself when the job chose one.
+
+    Every call gets an output limit (see MAX_OUTPUT_TOKENS) unless the worker's
+    own LLM_EXTRA_BODY already sets one. The worker's LLM_EXTRA_BODY pins its
+    default model to one provider; another model is not necessarily served
+    there, so for a job's own model that pin is dropped and everything else
     stays: above all the zero-data-retention rule, which a job cannot lift."""
-    model = spec.get("model")
-    if not model or f"openrouter/{model}" == env.get("STRIX_LLM"):
-        return {}
-    out = {"STRIX_LLM": f"openrouter/{model}"}
     try:
         extra = json.loads(env.get("LLM_EXTRA_BODY") or "{}")
     except ValueError:
         extra = {}
-    if isinstance(extra, dict) and isinstance(extra.get("provider"), dict):
-        provider = {k: v for k, v in extra["provider"].items() if k not in ("only", "order")}
-        out["LLM_EXTRA_BODY"] = json.dumps({**extra, "provider": provider})
+    if not isinstance(extra, dict):
+        extra = {}
+    extra.setdefault("max_tokens", MAX_OUTPUT_TOKENS)
+    out: dict = {}
+    model = spec.get("model")
+    if model and f"openrouter/{model}" != env.get("STRIX_LLM"):
+        out["STRIX_LLM"] = f"openrouter/{model}"
+        if isinstance(extra.get("provider"), dict):
+            extra["provider"] = {k: v for k, v in extra["provider"].items() if k not in ("only", "order")}
+    out["LLM_EXTRA_BODY"] = json.dumps(extra)
     return out
 
 
@@ -242,6 +257,7 @@ class Job:
         self.started = time.time()
         self.ended: float | None = None
         self.cost: float | None = None
+        self.usage: dict = {}
         self.findings: list[dict] = []
         self.proc: subprocess.Popen | None = None
         self._stop = threading.Event()
@@ -255,7 +271,7 @@ class Job:
             "maxBudgetUsd": self.spec["budget"], "maxMinutes": self.spec["minutes"],
             "startedAt": datetime.fromtimestamp(self.started, timezone.utc).isoformat(),
             "endedAt": datetime.fromtimestamp(self.ended, timezone.utc).isoformat() if self.ended else None,
-            "costUsd": self.cost, "findingsCount": len(self.findings),
+            "costUsd": self.cost, "usage": self.usage, "findingsCount": len(self.findings),
             "findings": self.findings,
         }
 
@@ -351,6 +367,8 @@ def _collect(job: Job) -> None:
         meta = json.loads((run / "run.json").read_text())
         usage = meta.get("llm_usage") or {}
         job.cost = usage.get("cost", meta.get("cost"))
+        # Token counts and the like, so a run's price can be explained. Numbers only.
+        job.usage = {k: v for k, v in usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
     except (OSError, ValueError):
         pass
     try:

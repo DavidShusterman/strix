@@ -236,20 +236,39 @@ class Model(unittest.TestCase):
         import server
         spec = server.validate(self._body())
         self.assertIsNone(spec["model"])
-        self.assertEqual(server.model_env(spec, dict(os.environ)), {})
+        changed = server.model_env(spec, dict(os.environ))
+        self.assertNotIn("STRIX_LLM", changed)
+        # The worker's own model keeps its provider pin.
+        self.assertEqual(json.loads(changed["LLM_EXTRA_BODY"])["provider"],
+                         {"only": ["fireworks"], "zdr": True, "data_collection": "deny"})
         self.assertEqual(server.model_of(spec), "z-ai/glm-5.3")
+
+    def test_every_call_gets_an_output_limit_unless_the_worker_set_its_own(self):
+        import server
+        spec = server.validate(self._body())
+        self.assertEqual(json.loads(server.model_env(spec, dict(os.environ))["LLM_EXTRA_BODY"])["max_tokens"],
+                         server.MAX_OUTPUT_TOKENS)
+        self.assertEqual(json.loads(server.model_env(spec, {"STRIX_LLM": "openrouter/z-ai/glm-5.3"})["LLM_EXTRA_BODY"]),
+                         {"max_tokens": server.MAX_OUTPUT_TOKENS})
+        own = {"STRIX_LLM": "openrouter/z-ai/glm-5.3", "LLM_EXTRA_BODY": json.dumps({"max_tokens": 8000})}
+        self.assertEqual(json.loads(server.model_env(spec, own)["LLM_EXTRA_BODY"])["max_tokens"], 8000)
+        broken = {"STRIX_LLM": "openrouter/z-ai/glm-5.3", "LLM_EXTRA_BODY": "not json"}
+        self.assertEqual(json.loads(server.model_env(spec, broken)["LLM_EXTRA_BODY"]), {"max_tokens": server.MAX_OUTPUT_TOKENS})
 
     def test_the_workers_own_model_by_name_changes_nothing(self):
         import server
         spec = server.validate(self._body(model="z-ai/glm-5.3"))
-        self.assertEqual(server.model_env(spec, dict(os.environ)), {})
+        changed = server.model_env(spec, dict(os.environ))
+        self.assertNotIn("STRIX_LLM", changed)
+        self.assertEqual(json.loads(changed["LLM_EXTRA_BODY"])["provider"]["only"], ["fireworks"])
 
     def test_another_model_drops_the_provider_pin_and_keeps_zero_retention(self):
         import server
         spec = server.validate(self._body(model="deepseek/deepseek-v4:nitro"))
         changed = server.model_env(spec, dict(os.environ))
         self.assertEqual(changed["STRIX_LLM"], "openrouter/deepseek/deepseek-v4:nitro")
-        self.assertEqual(json.loads(changed["LLM_EXTRA_BODY"]), {"provider": {"zdr": True, "data_collection": "deny"}})
+        self.assertEqual(json.loads(changed["LLM_EXTRA_BODY"]),
+                         {"provider": {"zdr": True, "data_collection": "deny"}, "max_tokens": server.MAX_OUTPUT_TOKENS})
         self.assertEqual(server.model_of(spec), "deepseek/deepseek-v4:nitro")
 
     def test_what_is_not_a_model_id_is_refused(self):
