@@ -345,6 +345,120 @@ class Changes(unittest.TestCase):
             ["src/app.ts", "Dockerfile", "apps/web/package.json", ".github/workflows/ci.yml"])
 
 
+class Tools(unittest.TestCase):
+    """A scan with tools only: what each tool's output becomes, and what a run does."""
+
+    SRC = Path("/workspace/source")
+    TARGET = "https://github.com/acme/shop"
+
+    def test_opengrep_is_one_finding_per_rule_with_its_places(self):
+        import code_tools
+        data = {"results": [
+            {"check_id": "opt.opengrep-rules.python.8200.python.sql-string-format", "path": "/workspace/source/app/db.py", "start": {"line": 7},
+             "extra": {"severity": "ERROR", "message": "SQL built by   string formatting.", "metadata": {"cwe": ["CWE-89: SQL Injection"]}}},
+            {"check_id": "opt.opengrep-rules.python.8200.python.sql-string-format", "path": "/workspace/source/app/orders.py", "start": {"line": 30},
+             "extra": {"severity": "ERROR", "message": "SQL built by string formatting.", "metadata": {}}},
+            {"check_id": "opt.opengrep-rules.yaml.8200.yaml.actions-pull-request-target", "path": "/workspace/source/.github/workflows/ci.yml", "start": {"line": 3},
+             "extra": {"severity": "WARNING", "message": "Runs on pull_request_target.", "metadata": {}}},
+        ]}
+        found = code_tools.read_opengrep(data, self.SRC, self.TARGET)
+        self.assertEqual(len(found), 2)
+        sql = found[0]
+        self.assertEqual(sql["severity"], "high")
+        self.assertEqual(sql["title"], "sql string format (2 places)")
+        self.assertEqual(sql["asset"], self.TARGET + ":app/db.py:7")
+        self.assertEqual(sql["cwe"], "CWE-89")
+        self.assertIn("- app/orders.py:30", sql["description"])
+        self.assertEqual(sql["source"], "opengrep")
+        self.assertEqual(found[1]["severity"], "medium")
+        self.assertIn("דפוס קוד מסוכן", sql["he"]["title"])
+        self.assertEqual(code_tools.read_opengrep({}, self.SRC, self.TARGET), [])
+
+    def test_osv_is_one_finding_per_library_and_advisory_with_the_fixed_version(self):
+        import code_tools
+        data = {"results": [{"source": {"path": "/workspace/source/pnpm-lock.yaml", "type": "lockfile"}, "packages": [{
+            "package": {"name": "lodash", "version": "4.17.20", "ecosystem": "npm"},
+            "vulnerabilities": [
+                {"id": "GHSA-35jh-r3h4-6jhm", "aliases": ["CVE-2021-23337"], "summary": "Command injection in lodash",
+                 "affected": [{"package": {"name": "lodash"}, "ranges": [{"events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]}],
+                 "database_specific": {"severity": "HIGH"}},
+                {"id": "GHSA-29mw-wpgm-hmr9", "aliases": ["CVE-2020-28500"], "summary": "ReDoS in lodash", "database_specific": {"severity": "MODERATE"}},
+            ],
+            "groups": [{"ids": ["GHSA-35jh-r3h4-6jhm"], "aliases": ["CVE-2021-23337", "GHSA-35jh-r3h4-6jhm"], "max_severity": "7.2"},
+                       {"ids": ["GHSA-29mw-wpgm-hmr9"], "aliases": ["CVE-2020-28500"], "max_severity": ""}],
+        }]}]}
+        found = code_tools.read_osv(data, self.SRC, self.TARGET)
+        self.assertEqual([f["title"] for f in found], ["CVE-2021-23337 in lodash 4.17.20", "CVE-2020-28500 in lodash 4.17.20"])
+        self.assertEqual([f["severity"] for f in found], ["high", "medium"])
+        self.assertEqual(found[0]["remediation"], "Upgrade lodash to 4.17.21 or later.")
+        self.assertEqual(found[0]["asset"], self.TARGET + ":pnpm-lock.yaml")
+        self.assertIn("לעדכן את lodash לגרסה 4.17.21", found[0]["he"]["todo"])
+        # No groups in the output: every advisory stands for itself.
+        del data["results"][0]["packages"][0]["groups"]
+        self.assertEqual(len(code_tools.read_osv(data, self.SRC, self.TARGET)), 2)
+        self.assertEqual(code_tools.read_osv({"results": []}, self.SRC, self.TARGET), [])
+
+    def test_a_secret_is_reported_by_kind_and_place_and_its_value_is_never_kept(self):
+        import code_tools
+        value = "AKIAIOSFODNN7EXAMPLE"
+        data = [{"rule": {"name": "AWS Access Key", "id": "kingfisher.aws.1"},
+                 "finding": {"snippet": value, "path": "/workspace/source/config/prod.env", "line": 4, "validation": {"status": "Active Credential"}}},
+                {"rule": {"name": "AWS Access Key", "id": "kingfisher.aws.1"},
+                 "finding": {"snippet": value, "path": "/workspace/source/config/prod.env", "line": 9, "validation": {"status": "Not Attempted"}}},
+                {"wrapper": {"matches": [{"rule": {"name": "Generic API Key"}, "finding": {"snippet": "abc", "path": "src/x.ts", "line": 1, "validation": {"status": "Inactive Credential"}}}]}}]
+        found = code_tools.read_kingfisher(data, self.SRC, self.TARGET)
+        self.assertEqual(len(found), 2)
+        live = next(f for f in found if "AWS" in f["title"])
+        self.assertEqual(live["severity"], "critical")
+        self.assertEqual(live["asset"], self.TARGET + ":config/prod.env:4")
+        self.assertIn("עדיין פעיל", live["he"]["title"])
+        self.assertEqual(next(f for f in found if "Generic" in f["title"])["severity"], "high")
+        self.assertNotIn(value, json.dumps(found))
+        # One JSON object a line is read too.
+        lines = "\n".join(json.dumps(row) for row in data)
+        self.assertEqual(len(code_tools.read_kingfisher(code_tools._parse_json_or_lines(lines), self.SRC, self.TARGET)), 2)
+
+    def test_a_run_uses_what_is_installed_and_says_what_each_tool_did(self):
+        import code_tools
+        import subprocess as sp
+        out = Path(TMP) / "tools-out"
+
+        def run(command, **_kwargs):
+            if command[0] == "opengrep":
+                Path(command[command.index("--output") + 1]).write_text(json.dumps({"results": [
+                    {"check_id": "8200.python.x", "path": "/workspace/source/a.py", "start": {"line": 1}, "extra": {"severity": "INFO", "message": "m"}}]}))
+                return sp.CompletedProcess(command, 1, "", "")
+            if command[0] == "osv-scanner":
+                raise sp.TimeoutExpired(command, 5)
+            return sp.CompletedProcess(command, 2, "", "boom\nkingfisher: bad flag")
+
+        findings, did = code_tools.run_tools(self.SRC, out, self.TARGET, 5, which=lambda name: None if name == "nothing" else "/usr/bin/" + name, run=run)
+        self.assertEqual(did["opengrep"], 1)
+        self.assertEqual(did["osv-scanner"], "timed out")
+        self.assertIn("kingfisher: bad flag", did["kingfisher"])
+        self.assertEqual(len(findings), 1)
+        _, none = code_tools.run_tools(self.SRC, out, self.TARGET, 5, which=lambda name: None, run=run)
+        self.assertEqual(set(none.values()), {"not installed"})
+
+    def test_the_tools_mode_is_for_a_repository_and_needs_no_model_credit(self):
+        import server
+        self.assertEqual(server.validate(body(mode="tools"))["mode"], "tools")
+        with self.assertRaises(server.Refused):
+            server.validate({"kind": "site", "target": "shop.example.com", "authorization": "We may test shop.example.com.",
+                             "budgetUsd": 1, "minutes": 5, "mode": "tools"})
+
+    def test_a_tools_job_with_no_tool_installed_fails_and_says_so(self):
+        import server
+        job = server.Job(server.validate(body(mode="tools")))
+        server.run_job(job)
+        self.assertEqual(job.status, "failed")
+        self.assertIn("not installed", job.detail)
+        self.assertEqual(job.cost, 0.0)
+        self.assertFalse((job.dir / "source").exists())
+        # Strix never ran.
+        self.assertFalse((job.dir / "strix_runs").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -35,6 +35,7 @@ with no live target in scope, and the clone is deleted when the job ends.
 from __future__ import annotations
 
 import base64
+import code_tools
 import ipaddress
 import json
 import os
@@ -54,7 +55,9 @@ from urllib.parse import urlparse
 
 WORKSPACE = Path(os.environ.get("PENTEST_WORKSPACE", "/workspace/jobs"))
 STRIX_BIN = os.environ.get("PENTEST_STRIX_BIN", "/app/.venv/bin/strix")
-MODES = {"quick", "standard", "deep"}
+# quick, standard and deep are Strix's own depths. "tools" is ours, for a repository only: no model
+# reads the code, three tools do (worker/code_tools.py), and the run costs nothing.
+MODES = {"quick", "standard", "deep", "tools"}
 WATCHDOG_SECONDS = 30
 WATCHDOG_FAILS = 3
 
@@ -233,6 +236,8 @@ def validate(body: dict) -> dict:
         raise Refused("minutes must be at most 720")
 
     mode = str(body.get("mode", "quick")).strip() or "quick"
+    if mode == "tools" and kind != "repository":
+        raise Refused("the tools mode is for a repository")
     if mode not in MODES:
         raise Refused("mode must be quick, standard or deep")
 
@@ -578,9 +583,18 @@ def run_job(job: Job) -> None:
     try:
         if spec["kind"] == "repository":
             source = _clone(job)
-            if job.scope == "unchanged":
+            if job.scope == "unchanged" and spec["mode"] != "tools":
                 # Nothing to read since the last review: no model is called, nothing is spent.
                 job.status, job.cost = "completed", 0.0
+                return
+            if spec["mode"] == "tools":
+                # The whole tree, whatever changed: the tools are quick and free, and a library
+                # can become vulnerable without a line of the code changing.
+                job.scope = "full"
+                job.findings, did = code_tools.run_tools(source, job.dir / "tools", spec["target"], min(spec["minutes"] * 60, 1800))
+                ran = [tool for tool, result in did.items() if isinstance(result, int)]
+                job.detail = "; ".join(f"{tool}: {result if not isinstance(result, int) else str(result) + ' findings'}" for tool, result in did.items())
+                job.status, job.cost = ("completed", 0.0) if ran else ("failed", 0.0)
                 return
             slug = spec["target"].split("github.com/", 1)[1]
             instruction = (_changes_scope(slug, spec["baseCommit"], job.changed) if job.scope == "changes"
@@ -701,7 +715,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             spec = validate(body)
-            check_credit(spec, credit_left())
+            if spec["mode"] != "tools":
+                check_credit(spec, credit_left())
             job = STATE.start(spec)
         except Refused as exc:
             code = 409 if "already running" in str(exc) else 400
