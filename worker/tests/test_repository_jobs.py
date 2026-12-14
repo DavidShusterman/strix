@@ -456,6 +456,19 @@ class Tools(unittest.TestCase):
         self.assertIn("Credential URI", real["he"]["title"])
         self.assertEqual(real["asset"], self.TARGET + ":apps/api/src/db.ts:9")
 
+    def test_a_credential_for_the_developers_own_machine_is_a_sample(self):
+        import code_tools
+        rule = {"name": "generic-credential-uri"}
+        data = [{"rule": rule, "finding": {"snippet": "postgresql://yalla:pw@localhost:5432/db", "path": "/workspace/source/.github/workflows/ci.yml", "line": 224,
+                                           "validation": {"status": "Not Attempted"}}},
+                {"rule": rule, "finding": {"snippet": "postgres://admin:hunter2@db.prod.internal/x", "path": "/workspace/source/src/db.ts", "line": 2,
+                                           "validation": {"status": "Not Attempted"}}}]
+        found = code_tools.read_kingfisher(data, self.SRC, self.TARGET)
+        self.assertEqual(sorted(f["severity"] for f in found), ["high", "low"])
+        self.assertNotIn("((", json.dumps(found, ensure_ascii=False))
+        self.assertTrue(code_tools.is_sample_value("http://user:pw@127.0.0.1:8080"))
+        self.assertFalse(code_tools.is_sample_value("postgres://a:b@db.acme.io/x"))
+
     def test_the_line_shown_hides_the_secret(self):
         import code_tools
         line = 'DATABASE_URL="postgres://admin:hunter2@db.prod:5432/app"'

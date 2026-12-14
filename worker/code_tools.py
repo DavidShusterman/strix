@@ -122,21 +122,31 @@ def is_sample_place(path: str) -> bool:
     return bool(_SAMPLE.search(path or ""))
 
 
+# A value that points at the developer's own machine or a documentation domain is not a credential in use.
+_LOCAL_VALUE = re.compile(r"(@|//)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9.-]*example\.(com|org|net))([:/]|$)", re.IGNORECASE)
+
+
+def is_sample_value(value: str) -> bool:
+    return bool(_LOCAL_VALUE.search(value or ""))
+
+
 # Kingfisher's names for the kinds of secret, as a reader knows them. A kind not listed keeps the tool's name.
+# Kingfisher's names for the kinds of secret, as a reader knows them, with a few words on what each is.
+# A kind not listed keeps the tool's name.
 SECRET_KINDS = {
-    "generic-credential-uri": "Credential URI (כתובת חיבור עם שם משתמש וסיסמה)",
-    "curl-auth-header": "Authorization header בפקודת curl",
-    "generic-api-key": "API key",
-    "generic-password": "password",
-    "generic-secret": "secret",
-    "jwt": "JWT token",
-    "private-key": "private key",
+    "generic-credential-uri": ("Credential URI", "כתובת חיבור שכוללת שם משתמש וסיסמה"),
+    "curl-auth-header": ("Authorization header", "פרטי הזדהות בפקודת curl"),
+    "generic-api-key": ("API key", ""),
+    "generic-password": ("password", ""),
+    "generic-secret": ("secret", ""),
+    "jwt": ("JWT token", ""),
+    "private-key": ("private key", ""),
 }
 
 
-def _kind_name(name: str) -> str:
+def _kind_name(name: str) -> tuple[str, str]:
     key = name.strip().lower().replace(" ", "-").replace("_", "-")
-    return SECRET_KINDS.get(key, name)
+    return SECRET_KINDS.get(key, (name, ""))
 
 
 # ── opengrep ──────────────────────────────────────────────────────────────────
@@ -290,7 +300,7 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
         line = found.get("line") or found.get("start_line")
         status = str((found.get("validation") or {}).get("status") or "").lower()
         live = "active" in status and "inactive" not in status
-        sample = is_sample_place(path) and not live
+        sample = (is_sample_place(path) or is_sample_value(str(found.get("snippet") or ""))) and not live
         group = groups.setdefault((name, sample), {"name": name, "sample": sample, "live": False, "places": [], "locations": []})
         group["live"] = group["live"] or live
         place = path + (f":{line}" if line else "")
@@ -304,7 +314,8 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
     findings = []
     for group in groups.values():
         name, places, live, sample = group["name"], group["places"], group["live"], group["sample"]
-        kind = _kind_name(name)
+        kind, gloss = _kind_name(name)
+        kind_said = f"{kind} ({gloss})" if gloss else kind
         count = len(places)
         files = len({place.rsplit(":", 1)[0] if place.rsplit(":", 1)[-1].isdigit() else place for place in places})
         in_files = "בקובץ אחד" if files == 1 else f"ב-{files} קבצים"
@@ -318,7 +329,8 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
             remediation = "Confirm each value is a placeholder. A real one must be revoked, replaced, and moved out of the repository."
             he = {
                 "title": f"ערכי התחברות לדוגמה בקבצי בדיקות ותיעוד ({kind})",
-                "what": f"מצאנו {count if count > 1 else 'ערך אחד'}{' ערכים' if count > 1 else ''} מסוג {kind} {in_files} של בדיקות, דוגמאות או תיעוד. "
+                "what": f"מצאנו {count if count > 1 else 'ערך אחד'}{' ערכים' if count > 1 else ''} מסוג {kind_said}, {in_files}, "
+                        "בקבצי בדיקות, דוגמאות, תיעוד או הגדרות לסביבת פיתוח מקומית (localhost). "
                         "לפי המיקום והתוכן הם נראים כמו ערכים לדוגמה ולא כמו secrets שבשימוש.",
                 "why": "ערך לדוגמה לא מסכן את העסק. הסיכון הוא רק אם אחד מהם הוא בעצם סיסמה אמיתית שהועתקה לשם, ואז כל מי שרואה את הקוד יכול להשתמש בה.",
                 "todo": "לעבור על המקומות שברשימה ולוודא שכולם ערכים מומצאים. אם אחד מהם אמיתי: לבטל אותו בשירות שהנפיק אותו, להנפיק חדש ולשמור אותו מחוץ לקוד.",
@@ -333,7 +345,7 @@ def read_kingfisher(data, source: Path, target: str) -> list[dict]:
                            "(an environment variable or a secret manager). Removing the line is not enough: the value stays in the repository's history.")
             he = {
                 "title": f"secret מסוג {kind} שמור בקוד" + (" ועדיין פעיל" if live else ""),
-                "what": f"בקוד עצמו, {in_files}, כתוב secret מסוג {kind} ({'מקום אחד' if count == 1 else f'{count} מקומות'})."
+                "what": f"בקוד עצמו, {in_files}, כתוב secret מסוג {kind_said} ({'מקום אחד' if count == 1 else f'{count} מקומות'})."
                         + (" בדקנו אותו מול השירות שהנפיק אותו, והוא עדיין עובד." if live else " לא בדקנו אם הוא עדיין עובד."),
                 "why": "כל מי שיש לו גישה לקוד, עובד, קבלן או מי שהמאגר דלף אליו, יכול להשתמש ב-secret ולהיכנס לשירות בשמכם.",
                 "todo": "לבטל את ה-secret בשירות שהנפיק אותו, להנפיק חדש ולשמור אותו מחוץ לקוד (משתנה סביבה או secret manager). "
