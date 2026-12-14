@@ -68,6 +68,8 @@ MODEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,48}/[a-z0-9][a-z0-9._-]{0,78}(:[a-
 
 def model_of(spec: dict) -> str:
     """The OpenRouter model a job runs on: its own choice, else the worker's."""
+    if spec.get("mode") == "tools":
+        return ""  # no model reads the code
     return spec.get("model") or os.environ.get("STRIX_LLM", "").removeprefix("openrouter/")
 
 

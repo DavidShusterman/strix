@@ -435,6 +435,10 @@ class Tools(unittest.TestCase):
         findings, did = code_tools.run_tools(self.SRC, out, self.TARGET, 5, which=lambda name: None if name == "nothing" else "/usr/bin/" + name, run=run)
         self.assertEqual(did["opengrep"], 1)
         self.assertEqual(did["osv-scanner"], "timed out")
+        # Among findings of one severity a secret comes before risky code, and a library last.
+        same = [{"severity": "high", "source": tool} for tool in ("osv-scanner", "opengrep", "kingfisher")]
+        same.sort(key=lambda f: (code_tools.SEVERITY_ORDER.index(f["severity"]), code_tools.TOOL_ORDER.index(f["source"])))
+        self.assertEqual([f["source"] for f in same], ["kingfisher", "opengrep", "osv-scanner"])
         self.assertIn("kingfisher: bad flag", did["kingfisher"])
         self.assertEqual(len(findings), 1)
         _, none = code_tools.run_tools(self.SRC, out, self.TARGET, 5, which=lambda name: None, run=run)
@@ -443,6 +447,7 @@ class Tools(unittest.TestCase):
     def test_the_tools_mode_is_for_a_repository_and_needs_no_model_credit(self):
         import server
         self.assertEqual(server.validate(body(mode="tools"))["mode"], "tools")
+        self.assertEqual(server.model_of(server.validate(body(mode="tools"))), "")
         with self.assertRaises(server.Refused):
             server.validate({"kind": "site", "target": "shop.example.com", "authorization": "We may test shop.example.com.",
                              "budgetUsd": 1, "minutes": 5, "mode": "tools"})

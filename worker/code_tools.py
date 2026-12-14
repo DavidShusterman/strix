@@ -29,6 +29,7 @@ MAX_PER_TOOL = 80
 LOCATIONS_SHOWN = 8
 
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
+TOOL_ORDER = ["kingfisher", "opengrep", "osv-scanner"]
 
 
 def _id(tool: str, *parts: str) -> str:
@@ -270,5 +271,6 @@ def run_tools(source: Path, out: Path, target: str, seconds: int, which=shutil.w
         found = sorted(read(data, source, target), key=lambda f: SEVERITY_ORDER.index(f["severity"]))
         did[tool] = len(found)
         findings.extend(found[:MAX_PER_TOOL])
-    findings.sort(key=lambda f: SEVERITY_ORDER.index(f["severity"]))
+    # Worst first, and among equals a secret before risky code before a library: a list is read from the top.
+    findings.sort(key=lambda f: (SEVERITY_ORDER.index(f["severity"]), TOOL_ORDER.index(f["source"])))
     return findings, did
