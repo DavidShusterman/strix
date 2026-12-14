@@ -76,6 +76,9 @@ def model_of(spec: dict) -> str:
 MAX_OUTPUT_TOKENS = int(os.environ.get("PENTEST_MAX_OUTPUT_TOKENS", "32000"))
 
 
+CONTEXT_MAX_TOKENS = int(os.environ.get("PENTEST_CONTEXT_MAX_TOKENS", "120000"))
+
+
 def model_env(spec: dict, env: dict) -> dict:
     """What a job changes in Strix's environment: the request body every model
     call carries, and the model itself when the job chose one.
@@ -573,6 +576,9 @@ def run_job(job: Job) -> None:
     (job.dir / "authorization.txt").write_text(spec["authorization"])
     env = dict(os.environ, STRIX_RUNTIME_BACKEND="local", STRIX_DISABLE_PROXY="1")
     env.update(model_env(spec, env))
+    # Strix fills whatever window the model allows, and the input is nearly the whole price of a run:
+    # the first full review sent 237,000 tokens a call on average. A ceiling makes it summarise sooner.
+    env.setdefault("STRIX_CONTEXT_MAX_TOKENS", str(CONTEXT_MAX_TOKENS))
     log = (job.dir / "strix.log").open("w")
     watch = threading.Thread(target=_watchdog, args=(job,), daemon=True)
     try:
