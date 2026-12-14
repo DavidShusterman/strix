@@ -117,8 +117,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(seen["args"][seen["args"].index("-t") + 1], str(job.dir / "source"))
         # Strix never receives git's credentials.
         self.assertEqual(seen["env"], {})
-        # It is told how much context it may fill.
-        self.assertEqual(seen["context"], str(server.CONTEXT_MAX_TOKENS))
+        # No ceiling on its context unless the operator set one.
+        self.assertIsNone(seen["context"])
         finding = job.findings[0]
         self.assertEqual(finding["asset"], REPO + ":app/db.py:7")
         self.assertEqual(finding["asset_type"], "code")
