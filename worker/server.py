@@ -284,6 +284,7 @@ class Job:
         self.scope: str | None = None
         self.changed: list[str] = []
         self.findings: list[dict] = []
+        self.report = ""
         self.proc: subprocess.Popen | None = None
         self._stop = threading.Event()
 
@@ -301,10 +302,12 @@ class Job:
             "hints": len(self.spec.get("hints") or []),
             "costUsd": self.cost, "usage": self.usage, "findingsCount": len(self.findings),
             "findings": self.findings,
+            "report": self.report,
         }
 
 
 MAX_HINTS = 25
+REPORT_CHARS = 20000
 HINT_CHARS = 400
 
 
@@ -475,6 +478,12 @@ def _collect(job: Job) -> None:
         # Token counts and the like, so a run's price can be explained. Numbers only.
         job.usage = {k: v for k, v in usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
     except (OSError, ValueError):
+        pass
+    try:
+        # The tester's own account of what it tried, when it got to write one (a run stopped at its
+        # budget may not have).
+        job.report = (run / "penetration_test_report.md").read_text(errors="replace")[:REPORT_CHARS]
+    except OSError:
         pass
     try:
         vulns = json.loads((run / "vulnerabilities.json").read_text())
