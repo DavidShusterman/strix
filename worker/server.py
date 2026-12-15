@@ -311,15 +311,28 @@ REPORT_CHARS = 20000
 # How many screenshots a job returns, and the ceilings that keep one response sane.
 MAX_SHOTS = 10
 SHOT_MAX_BYTES = 3 * 1024 * 1024
+BROWSER_SHOTS = Path(os.environ.get("PENTEST_BROWSER_SHOTS", "/workspace/.agent-browser-screenshots"))
 
 
 def _collect_shots(job: Job) -> list[dict]:
     """The PNGs the tester took, newest-looking first, as base64. Site jobs only
     (a code review opens no browser). Bounded in count and size for one response."""
-    folder = job.dir / "shots"
-    if not folder.is_dir():
-        return []
-    files = sorted((f for f in folder.glob("*.png") if f.is_file()), key=lambda f: f.stat().st_mtime)
+    # The job's own folder, and the browser's default one (its skill names that path, so the agent
+    # may save there). One job runs at a time: a file from before this job started is not its own.
+    started = getattr(job, "started", 0) or 0
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for folder in (job.dir / "shots", job.dir, BROWSER_SHOTS):
+        if not folder.is_dir():
+            continue
+        for f in folder.rglob("*.png") if folder == job.dir else folder.glob("*.png"):
+            try:
+                if f.is_file() and f.resolve() not in seen and f.stat().st_mtime >= started:
+                    seen.add(f.resolve())
+                    files.append(f)
+            except OSError:
+                continue
+    files.sort(key=lambda f: f.stat().st_mtime)
     out: list[dict] = []
     for f in files[:MAX_SHOTS]:
         try:
@@ -337,10 +350,12 @@ def _scope(target: str, hints: list[str] | tuple = ()) -> str:
     text = (f"Test only {target}. Every other host, port and service is out of scope. "
             f"If {target} stops answering, stop and report that; do not look for another target. "
             f"Do not run any test that can take a service down. "
-            f"As you work, document your testing visually: use `agent-browser screenshot` to capture the "
-            f"site's main pages, any login or admin screen you reach, and each endpoint or weakness you probe "
-            f"(the request or its result on screen). These screenshots go into the client's report as evidence of "
-            f"the work, so take them throughout, not only for confirmed findings.")
+            f"Document your testing visually, at least 6 times over the run: open the page in agent-browser and "
+            f"save a screenshot with a short descriptive English file name, for example "
+            f"`agent-browser screenshot /workspace/.agent-browser-screenshots/login-page.png`. Capture the home page, "
+            f"any login or admin screen you reach, the API documentation if it is public, and the page or response "
+            f"of each weakness you probe. These files go into the client's report as evidence of the work, so save "
+            f"them throughout the run, not only for confirmed findings. You do not need to view them.")
     if not hints:
         return text
     lines = "\n".join(f"- {hint}" for hint in hints)
@@ -578,6 +593,28 @@ def _last_words(path: Path, lines: int = 6, limit: int = 600) -> str:
     return _SECRETISH.sub("[hidden]", tail)[-limit:]
 
 
+LOG_TAIL_CHARS = 200_000
+
+
+def _log_tail(job: Job) -> str:
+    """The end of a job's own log for the operator: colour codes removed and
+    anything shaped like a key or a token blanked."""
+    text = ""
+    for name in ("strix.log",):
+        try:
+            text = (job.dir / name).read_text(errors="replace")[-LOG_TAIL_CHARS:]
+        except OSError:
+            continue
+    # Strix's own run folder keeps its event log too.
+    for run in sorted((job.dir / "strix_runs").glob("*/"), key=lambda q: q.stat().st_mtime)[-1:]:
+        for extra in sorted(run.glob("*.log"))[:3]:
+            try:
+                text += f"\n===== {extra.name} =====\n" + extra.read_text(errors="replace")[-LOG_TAIL_CHARS:]
+            except OSError:
+                pass
+    return _SECRETISH.sub("[hidden]", _ANSI.sub("", text))[-2 * LOG_TAIL_CHARS:]
+
+
 OPENROUTER = "https://openrouter.ai/api/v1"
 
 
@@ -747,7 +784,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             self._send(401, {"error": "unauthorized"})
             return
-        m = re.fullmatch(r"/jobs/([A-Za-z0-9-]+)(/findings|/shots)?", self.path)
+        m = re.fullmatch(r"/jobs/([A-Za-z0-9-]+)(/findings|/shots|/log)?", self.path)
         if not m:
             self._send(404, {"error": "not found"})
             return
@@ -760,6 +797,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, path.read_text() if path.exists() else "", "application/x-ndjson")
         elif m.group(2) == "/shots":
             self._send(200, {"shots": _collect_shots(job)})
+        elif m.group(2) == "/log":
+            self._send(200, _log_tail(job), "text/plain")
         else:
             self._send(200, job.as_dict())
 

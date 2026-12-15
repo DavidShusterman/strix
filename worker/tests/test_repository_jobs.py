@@ -119,6 +119,18 @@ class Refusals(unittest.TestCase):
             self.assertEqual([s["name"] for s in out], ["01-home", "02-login"])  # png only, oversize dropped
             self.assertTrue(all(s["type"] == "image/png" and s["image"] for s in out))
 
+    def test_a_jobs_log_is_readable_with_keys_hidden(self):
+        import server, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            job = type("J", (), {})()
+            job.dir = Path(tmp)
+            (Path(tmp) / "strix.log").write_text("\x1b[31mstarting\x1b[0m\nusing key sk-or-v1-abcdefghijkl\nError: boom\n")
+            text = server._log_tail(job)
+            self.assertIn("starting", text)
+            self.assertIn("Error: boom", text)
+            self.assertNotIn("sk-or-v1-abcdefghijkl", text)
+            self.assertNotIn("\x1b", text)
+
     def test_site_jobs_keep_their_gates(self):
         with self.assertRaises(server.Refused) as ctx:
             server.validate({"target": "https://localhost", "authorization": "We may test localhost.",
