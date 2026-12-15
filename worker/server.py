@@ -308,13 +308,39 @@ class Job:
 
 MAX_HINTS = 25
 REPORT_CHARS = 20000
+# How many screenshots a job returns, and the ceilings that keep one response sane.
+MAX_SHOTS = 10
+SHOT_MAX_BYTES = 3 * 1024 * 1024
+
+
+def _collect_shots(job: Job) -> list[dict]:
+    """The PNGs the tester took, newest-looking first, as base64. Site jobs only
+    (a code review opens no browser). Bounded in count and size for one response."""
+    folder = job.dir / "shots"
+    if not folder.is_dir():
+        return []
+    files = sorted((f for f in folder.glob("*.png") if f.is_file()), key=lambda f: f.stat().st_mtime)
+    out: list[dict] = []
+    for f in files[:MAX_SHOTS]:
+        try:
+            raw = f.read_bytes()
+        except OSError:
+            continue
+        if not raw or len(raw) > SHOT_MAX_BYTES:
+            continue
+        out.append({"name": f.stem[:120], "image": base64.b64encode(raw).decode(), "type": "image/png"})
+    return out
 HINT_CHARS = 400
 
 
 def _scope(target: str, hints: list[str] | tuple = ()) -> str:
     text = (f"Test only {target}. Every other host, port and service is out of scope. "
             f"If {target} stops answering, stop and report that; do not look for another target. "
-            f"Do not run any test that can take a service down.")
+            f"Do not run any test that can take a service down. "
+            f"As you work, document your testing visually: use `agent-browser screenshot` to capture the "
+            f"site's main pages, any login or admin screen you reach, and each endpoint or weakness you probe "
+            f"(the request or its result on screen). These screenshots go into the client's report as evidence of "
+            f"the work, so take them throughout, not only for confirmed findings.")
     if not hints:
         return text
     lines = "\n".join(f"- {hint}" for hint in hints)
@@ -634,6 +660,9 @@ def run_job(job: Job) -> None:
             cmd = [STRIX_BIN, "-n", "-t", str(source), "-m", spec["mode"],
                    "--max-budget", str(spec["budget"]), "--instruction", instruction]
         else:
+            shots = job.dir / "shots"
+            shots.mkdir(parents=True, exist_ok=True)
+            env["AGENT_BROWSER_SCREENSHOT_DIR"] = str(shots)
             cmd = [STRIX_BIN, "-n", "-t", spec["target"], "-m", spec["mode"],
                    "--max-budget", str(spec["budget"]), "--instruction", _scope(spec["target"], spec.get("hints") or ())]
         job.proc = subprocess.Popen(cmd, cwd=job.dir, stdout=log, stderr=subprocess.STDOUT, env=env)
@@ -718,7 +747,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             self._send(401, {"error": "unauthorized"})
             return
-        m = re.fullmatch(r"/jobs/([A-Za-z0-9-]+)(/findings)?", self.path)
+        m = re.fullmatch(r"/jobs/([A-Za-z0-9-]+)(/findings|/shots)?", self.path)
         if not m:
             self._send(404, {"error": "not found"})
             return
@@ -726,9 +755,11 @@ class Handler(BaseHTTPRequestHandler):
         if not job:
             self._send(404, {"error": "no such job"})
             return
-        if m.group(2):
+        if m.group(2) == "/findings":
             path = job.dir / "findings.jsonl"
             self._send(200, path.read_text() if path.exists() else "", "application/x-ndjson")
+        elif m.group(2) == "/shots":
+            self._send(200, {"shots": _collect_shots(job)})
         else:
             self._send(200, job.as_dict())
 

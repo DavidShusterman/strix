@@ -98,9 +98,26 @@ class Refusals(unittest.TestCase):
         self.assertIn("- sql injection in app/db.py:7", text)
         self.assertIn("not confirmed", text)
         self.assertNotIn("leads", server._scope("https://shop.example"))
+        # A site scope asks the agent to take screenshots as evidence of the work.
+        self.assertIn("agent-browser screenshot", text)
         self.refused("hints are for a site", hints=["x"])
         self.refused("hints must be a list", hints="x")
         self.refused("hints must be a list", hints=["x"] * (server.MAX_HINTS + 1))
+
+    def test_a_job_returns_the_screenshots_it_took(self):
+        import server, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            job = type("J", (), {})()
+            job.dir = Path(tmp)
+            self.assertEqual(server._collect_shots(job), [])  # no shots dir yet
+            shots = Path(tmp) / "shots"; shots.mkdir()
+            (shots / "01-home.png").write_bytes(b"\x89PNG\r\n" + b"a" * 20)
+            (shots / "02-login.png").write_bytes(b"\x89PNG\r\n" + b"b" * 20)
+            (shots / "huge.png").write_bytes(b"\x89PNG" + b"c" * (server.SHOT_MAX_BYTES + 1))
+            (shots / "notes.txt").write_text("ignored")
+            out = server._collect_shots(job)
+            self.assertEqual([s["name"] for s in out], ["01-home", "02-login"])  # png only, oversize dropped
+            self.assertTrue(all(s["type"] == "image/png" and s["image"] for s in out))
 
     def test_site_jobs_keep_their_gates(self):
         with self.assertRaises(server.Refused) as ctx:
