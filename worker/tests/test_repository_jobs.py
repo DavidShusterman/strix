@@ -92,6 +92,16 @@ class Refusals(unittest.TestCase):
     def test_unknown_kind(self):
         self.refused("kind must be", kind="folder")
 
+    def test_a_site_job_takes_code_leads_into_its_instruction(self):
+        text = server._scope("https://shop.example", ["sql injection in app/db.py:7", "reflected xss in routes/search.js:12"])
+        self.assertIn("Test only https://shop.example", text)
+        self.assertIn("- sql injection in app/db.py:7", text)
+        self.assertIn("not confirmed", text)
+        self.assertNotIn("leads", server._scope("https://shop.example"))
+        self.refused("hints are for a site", hints=["x"])
+        self.refused("hints must be a list", hints="x")
+        self.refused("hints must be a list", hints=["x"] * (server.MAX_HINTS + 1))
+
     def test_site_jobs_keep_their_gates(self):
         with self.assertRaises(server.Refused) as ctx:
             server.validate({"target": "https://localhost", "authorization": "We may test localhost.",
@@ -416,6 +426,50 @@ class Tools(unittest.TestCase):
         del data["results"][0]["packages"][0]["groups"]
         self.assertEqual(len(code_tools.read_osv(data, self.SRC, self.TARGET)), 2)
         self.assertEqual(code_tools.read_osv({"results": []}, self.SRC, self.TARGET), [])
+
+    def test_a_library_installed_only_for_development_is_low(self):
+        import code_tools, tempfile
+        lock = {
+            "lockfileVersion": "9.0",
+            "importers": {".": {
+                "dependencies": {"express": {"specifier": "^4", "version": "4.19.2"}},
+                "devDependencies": {"vitest": {"specifier": "^3", "version": "3.2.4(@types/node@22.0.0)"},
+                                    "shared": {"specifier": "^1", "version": "1.0.0"}},
+            }},
+            "snapshots": {
+                "express@4.19.2": {"dependencies": {"shared": "1.0.0", "qs": "6.11.0"}},
+                "qs@6.11.0": {},
+                "shared@1.0.0": {},
+                "vitest@3.2.4(@types/node@22.0.0)": {"dependencies": {"tinypool": "1.1.1", "alias": "real-lib@2.0.0"}},
+                "tinypool@1.1.1": {},
+                "real-lib@2.0.0": {},
+            },
+        }
+        self.assertEqual(code_tools._pnpm_dev_only(lock), {("vitest", "3.2.4"), ("tinypool", "1.1.1"), ("real-lib", "2.0.0")})
+        self.assertEqual(code_tools._pnpm_dev_only({"packages": {"/jest@29.0.0": {"dev": True}, "/@scope/x@1.0.0(p@1)": {"dev": True},
+                                                                 "/react@18.0.0": {"dev": False}}}),
+                         {("jest", "29.0.0"), ("@scope/x", "1.0.0")})
+        self.assertEqual(code_tools._npm_dev_only({"packages": {"": {}, "node_modules/jest": {"version": "29.0.0", "dev": True},
+                                                                "node_modules/react": {"version": "18.0.0"}}}), {("jest", "29.0.0")})
+        with tempfile.TemporaryDirectory() as tmp:
+            import yaml
+            src = Path(tmp)
+            (src / "pnpm-lock.yaml").write_text(yaml.safe_dump(lock))
+            vuln = lambda vid: {"id": vid, "summary": "bad", "database_specific": {"severity": "CRITICAL"}}
+            data = {"results": [{"source": {"path": str(src / "pnpm-lock.yaml")}, "packages": [
+                {"package": {"name": "tinypool", "version": "1.1.1", "ecosystem": "npm"}, "vulnerabilities": [vuln("GHSA-1")]},
+                {"package": {"name": "qs", "version": "6.11.0", "ecosystem": "npm"}, "vulnerabilities": [vuln("GHSA-2")]},
+            ]}]}
+            dev, live = code_tools.read_osv(data, src, self.TARGET)
+            self.assertEqual((dev["severity"], live["severity"]), ("low", "critical"))
+            self.assertIn("dev-only", dev["tags"])
+            self.assertIn("devDependencies", dev["he"]["what"])
+            self.assertNotIn("dev-only", live["tags"])
+        # osv-scanner's own group, when it gives one, is enough.
+        data = {"results": [{"source": {"path": "/nowhere/package-lock.json"}, "packages": [
+            {"package": {"name": "jest", "version": "29.0.0"}, "dependency_groups": ["dev"],
+             "vulnerabilities": [{"id": "GHSA-3", "database_specific": {"severity": "HIGH"}}]}]}]}
+        self.assertEqual(code_tools.read_osv(data, self.SRC, self.TARGET)[0]["severity"], "low")
 
     def test_a_secret_is_reported_by_kind_and_place_and_its_value_is_never_kept(self):
         import code_tools

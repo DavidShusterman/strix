@@ -251,8 +251,16 @@ def validate(body: dict) -> dict:
         if not _target_answers(host, scheme, port):
             raise Refused(f"{target} does not answer; nothing was tested")
 
+    hints = body.get("hints") or []
+    if not isinstance(hints, list) or len(hints) > MAX_HINTS or not all(isinstance(h, str) for h in hints):
+        raise Refused(f"hints must be a list of at most {MAX_HINTS} lines")
+    if hints and kind != "site":
+        raise Refused("hints are for a site")
+    hints = [h for h in (re.sub(r"[\x00-\x1f\x7f]+", " ", h).strip()[:HINT_CHARS] for h in hints) if h]
+
     return {"kind": kind, "target": target, "host": host, "scheme": scheme, "port": port,
             "authorization": auth, "budget": budget, "minutes": minutes, "mode": mode, "model": model,
+            "hints": hints,
             "baseCommit": body.get("baseCommit") if kind == "repository" else None,
             "cloneToken": token}
 
@@ -290,15 +298,28 @@ class Job:
             "endedAt": datetime.fromtimestamp(self.ended, timezone.utc).isoformat() if self.ended else None,
             "commit": self.commit, "baseCommit": self.spec.get("baseCommit"),
             "scope": self.scope, "changedFiles": len(self.changed),
+            "hints": len(self.spec.get("hints") or []),
             "costUsd": self.cost, "usage": self.usage, "findingsCount": len(self.findings),
             "findings": self.findings,
         }
 
 
-def _scope(target: str) -> str:
-    return (f"Test only {target}. Every other host, port and service is out of scope. "
+MAX_HINTS = 25
+HINT_CHARS = 400
+
+
+def _scope(target: str, hints: list[str] | tuple = ()) -> str:
+    text = (f"Test only {target}. Every other host, port and service is out of scope. "
             f"If {target} stops answering, stop and report that; do not look for another target. "
             f"Do not run any test that can take a service down.")
+    if not hints:
+        return text
+    lines = "\n".join(f"- {hint}" for hint in hints)
+    return (f"{text}\n\nA review of this site's source code flagged the suspected weaknesses below. "
+            f"They are leads, not confirmed: find the page or API endpoint each one sits behind on {target}, "
+            f"try to exploit it there, and report every one you confirm with its proof. "
+            f"Spend most of the time on these leads before exploring on your own. "
+            f"The file paths are in the code, not on the site.\n{lines}")
 
 
 def _code_scope(slug: str) -> str:
@@ -605,7 +626,7 @@ def run_job(job: Job) -> None:
                    "--max-budget", str(spec["budget"]), "--instruction", instruction]
         else:
             cmd = [STRIX_BIN, "-n", "-t", spec["target"], "-m", spec["mode"],
-                   "--max-budget", str(spec["budget"]), "--instruction", _scope(spec["target"])]
+                   "--max-budget", str(spec["budget"]), "--instruction", _scope(spec["target"], spec.get("hints") or ())]
         job.proc = subprocess.Popen(cmd, cwd=job.dir, stdout=log, stderr=subprocess.STDOUT, env=env)
         watch.start()
         code = job.proc.wait()

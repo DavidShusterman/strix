@@ -226,15 +226,109 @@ def _fixed_in(vulnerability: dict, package: str) -> str:
     return fixed[-1] if fixed else ""
 
 
+def _bare(version: str) -> str:
+    """A pnpm version without its peer suffix: 1.2.3(react@18) -> 1.2.3."""
+    return str(version).split("(", 1)[0]
+
+
+def _pnpm_dev_only(lock: dict) -> set[tuple[str, str]] | None:
+    """The (name, version) pairs a pnpm lockfile installs only for development."""
+    packages = lock.get("packages") or {}
+    flagged = {key: value for key, value in packages.items() if isinstance(value, dict) and "dev" in value}
+    if flagged:  # lockfile v5/v6: every package carries dev: true/false
+        out = set()
+        for key, value in flagged.items():
+            if value.get("dev") is True:
+                text = key.lstrip("/")
+                if "@" in text[1:]:  # v6: name@1.2.3 or @scope/name@1.2.3(peer@1)
+                    at = text.index("@", 1)
+                    name, version = text[:at], text[at + 1:]
+                else:  # v5: name/1.2.3
+                    name, _, version = text.rpartition("/")
+                out.add((name, _bare(version)))
+        return out
+    graph = lock.get("snapshots") or packages
+    if not graph or not lock.get("importers"):
+        return None
+
+    def deps_of(node: dict | None) -> dict:
+        node = node or {}
+        return {**(node.get("dependencies") or {}), **(node.get("optionalDependencies") or {})}
+
+    def walk(starts: list[tuple[str, str]]) -> set[str]:
+        seen: set[str] = set()
+        stack = [f"{n}@{v}" for n, v in starts]
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            for dep, ver in deps_of(graph.get(key)).items():
+                ver = ver.get("version", "") if isinstance(ver, dict) else str(ver)
+                if not ver.startswith(("link:", "file:")):
+                    # An alias names its package: dep: real-name@1.2.3
+                    stack.append(ver if "@" in _bare(ver)[1:] else f"{dep}@{ver}")
+        return seen
+
+    def starts(field: str) -> list[tuple[str, str]]:
+        out = []
+        for importer in (lock.get("importers") or {}).values():
+            for dep, spec in ((importer or {}).get(field) or {}).items():
+                ver = spec.get("version", "") if isinstance(spec, dict) else str(spec)
+                if not ver.startswith(("link:", "file:")):
+                    out.append((ver[:ver.index("@", 1)], ver[ver.index("@", 1) + 1:]) if "@" in _bare(ver)[1:] else (dep, ver))
+        return out
+
+    prod = walk(starts("dependencies") + starts("optionalDependencies"))
+    dev = walk(starts("devDependencies")) - prod
+
+    def pair(key: str) -> tuple[str, str]:
+        at = key.index("@", 1)
+        return key[:at], _bare(key[at + 1:])
+
+    prod_pairs = {pair(k) for k in prod if "@" in k[1:]}
+    return {pair(k) for k in dev if "@" in k[1:]} - prod_pairs
+
+
+def _npm_dev_only(lock: dict) -> set[tuple[str, str]] | None:
+    packages = lock.get("packages")
+    if not isinstance(packages, dict):
+        return None
+    out = set()
+    for key, value in packages.items():
+        if key and isinstance(value, dict) and value.get("dev") is True:
+            out.add((value.get("name") or key.rsplit("node_modules/", 1)[-1], str(value.get("version") or "")))
+    return out
+
+
+def dev_only(lockfile: Path) -> set[tuple[str, str]] | None:
+    """Libraries a lockfile installs only for development (tests, build tools),
+    or None when it cannot tell. They do not run on the live site."""
+    try:
+        text = lockfile.read_text(errors="replace")
+        if lockfile.name == "pnpm-lock.yaml":
+            import yaml
+            return _pnpm_dev_only(yaml.safe_load(text) or {})
+        if lockfile.name == "package-lock.json":
+            return _npm_dev_only(json.loads(text))
+    except Exception:
+        return None
+    return None
+
+
 def read_osv(data: dict, source: Path, target: str) -> list[dict]:
     """One finding per library and advisory. Aliases of one advisory (a CVE and
-    its GHSA) are one finding, as osv-scanner groups them."""
+    its GHSA) are one finding, as osv-scanner groups them. A library installed
+    only for development is low: it does not run on the site."""
     findings = []
     for result in data.get("results") or []:
         lockfile = _relative(((result.get("source") or {}).get("path")) or "", source)
+        dev = dev_only(source / lockfile) if lockfile else None
         for entry in result.get("packages") or []:
             package = entry.get("package") or {}
             name, version = str(package.get("name") or ""), str(package.get("version") or "")
+            groups_of_dep = [str(g) for g in entry.get("dependency_groups") or []]
+            dev_lib = (bool(groups_of_dep) and all(g == "dev" for g in groups_of_dep)) or (dev is not None and (name, version) in dev)
             by_id = {str(v.get("id")): v for v in entry.get("vulnerabilities") or [] if v.get("id")}
             groups = entry.get("groups") or [{"ids": [vid]} for vid in by_id]
             for group in groups:
@@ -249,18 +343,24 @@ def read_osv(data: dict, source: Path, target: str) -> list[dict]:
                      if str((v.get("database_specific") or {}).get("severity", "")).upper() in _WORD_SEVERITY), "medium")
                 fixed = next((f for f in (_fixed_in(v, name) for v in known) if f), "")
                 summary = next((str(v.get("summary")) for v in known if v.get("summary")), "")
-                findings.append(_finding(
-                    "osv-scanner", (name, version, advisory), severity, f"{advisory} in {name} {version}",
-                    f"{summary}\n\nPackage: {name} {version} ({package.get('ecosystem') or 'unknown ecosystem'})\nAdvisories: {', '.join(names[:6])}\nDeclared in: {lockfile}",
+                finding = _finding(
+                    "osv-scanner", (name, version, advisory), "low" if dev_lib else severity, f"{advisory} in {name} {version}",
+                    f"{summary}\n\nPackage: {name} {version} ({package.get('ecosystem') or 'unknown ecosystem'})\nAdvisories: {', '.join(names[:6])}\nDeclared in: {lockfile}"
+                    + (f"\nInstalled only for development (tests, build tools); it does not run on the site. Advisory severity: {severity}." if dev_lib else ""),
                     f"Upgrade {name} to {fixed} or later." if fixed else f"Upgrade {name} to a version without this advisory.",
                     target, lockfile, "",
                     {
-                        "title": f"ספרייה עם חולשה ידועה: {name} {version}",
-                        "what": f"הקוד משתמש בגרסה {version} של הספרייה {name}, שפורסמה בה חולשה ({advisory}).",
-                        "why": "חולשה שפורסמה מוכרת גם לתוקפים, ואפשר לנצל אותה בלי למצוא פרצה חדשה. לא בדקנו אם החלק הפגיע של הספרייה בשימוש אצלכם.",
+                        "title": f"ספרייה עם חולשה ידועה: {name} {version}" + (" (סביבת פיתוח)" if dev_lib else ""),
+                        "what": f"הקוד משתמש בגרסה {version} של הספרייה {name}, שפורסמה בה חולשה ({advisory})."
+                                + (" הספרייה מותקנת רק לפיתוח ולבדיקות (devDependencies) ולא רצה באתר עצמו." if dev_lib else ""),
+                        "why": ("הסיכון הוא למחשבי המפתחים ולתהליך ה-build, לא לגולשים באתר. עדיין כדאי לעדכן, כי תוקף שמגיע לסביבת הפיתוח יכול להגיע משם לקוד ולסביבת הייצור." if dev_lib else
+                                "חולשה שפורסמה מוכרת גם לתוקפים, ואפשר לנצל אותה בלי למצוא פרצה חדשה. לא בדקנו אם החלק הפגיע של הספרייה בשימוש אצלכם."),
                         "todo": f"לעדכן את {name} לגרסה {fixed} ומעלה." if fixed else f"לעדכן את {name} לגרסה שבה החולשה תוקנה.",
                     },
-                ))
+                )
+                if dev_lib:
+                    finding["tags"].append("dev-only")
+                findings.append(finding)
     return findings
 
 
