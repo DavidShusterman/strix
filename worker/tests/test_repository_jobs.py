@@ -640,3 +640,24 @@ def test_last_words_of_a_failed_run_hide_keys_and_stay_short(tmp_path):
     assert "sk-or-v1" not in words and "ghs_ABCDEFGH" not in words
     assert len(server._last_words(log, limit=40)) <= 40
     assert server._last_words(tmp_path / "missing.log") == ""
+
+
+class AddContextTest(unittest.TestCase):
+    def test_lines_around_and_masks_near_a_secret(self):
+        import code_tools
+        tmp_path = Path(tempfile.mkdtemp())
+        (tmp_path / "app.py").write_text("a = 1\nb = 2\nimport os\nDB = 'postgres://u:hunter22@db/x'\nAPI_KEY=abcdef123456\nc = 3\nd = 4\ne = 5\n")
+        (tmp_path / "web.js").write_text("const x = 1;\nconst token = 'ghp_abcdefghijklmnop';\nrun(x);\n")
+        findings = [
+            {"code_locations": [{"file": "app.py", "start_line": 4, "snippet": "DB = '••••'"}]},
+            {"code_locations": [{"file": "web.js", "start_line": 3, "snippet": "run(x);"}]},
+        ]
+        code_tools.add_context(findings, tmp_path)
+        near = findings[0]["code_locations"][0]["context"]
+        assert [line["line"] for line in near] == [1, 2, 3, 4, 5, 6, 7]
+        assert near[3]["text"] == "DB = '••••'"
+        assert "abcdef123456" not in near[4]["text"]
+        plain = findings[1]["code_locations"][0]["context"]
+        assert plain[2] == {"line": 3, "text": "run(x);"}
+        assert "ghp_abcdefghijklmnop" not in plain[1]["text"]
+

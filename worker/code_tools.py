@@ -112,6 +112,42 @@ def _location(path: str, line, snippet: str) -> dict:
             "snippet": snippet, "fix_before": None, "fix_after": None}
 
 
+CONTEXT_LINES = 3
+CONTEXT_CHARS = 160
+_ANY_VALUE = re.compile(r"([:=]\s*)\S.*$")
+_KEYED = re.compile(r"""((?:secret|token|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential)[A-Za-z_]*["']?\s*[:=]\s*)["']?[^\s"',;]{6,}["']?""", re.IGNORECASE)
+_TOKENISH = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{12,}|xox[abp]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+)")
+
+
+def add_context(findings: list[dict], source: Path) -> None:
+    """Gives each location the lines around it, read from the clone, as an editor shows them:
+    `context` = [{"line": n, "text": ...}], CONTEXT_LINES above and below. The located line is the
+    snippet as it was (masked where it was). Around a masked line everything that looks like a
+    value is masked too; elsewhere anything shaped like a key or a password in an address."""
+    for finding in findings:
+        for loc in finding.get("code_locations") or []:
+            path, start = str(loc.get("file") or ""), loc.get("start_line")
+            if not path or not isinstance(start, int) or start < 1 or loc.get("context"):
+                continue
+            try:
+                with (source / path).open(errors="replace") as fh:
+                    lines = fh.read().split("\n")
+            except OSError:
+                continue
+            masked = "••••" in str(loc.get("snippet") or "")
+            out = []
+            for number in range(max(1, start - CONTEXT_LINES), min(len(lines), start + CONTEXT_LINES) + 1):
+                text = lines[number - 1].rstrip()
+                if masked:
+                    # Around a secret: the line itself as the tool masked it, every value next to it hidden.
+                    text = str(loc.get("snippet")) if number == start else _ANY_VALUE.sub(r"\1••••", mask(text))
+                else:
+                    text = _KEYED.sub(r"\1••••", _TOKENISH.sub("••••", _URI_PASSWORD.sub(r"\1••••\2", text)))
+                out.append({"line": number, "text": text[:CONTEXT_CHARS] + ("…" if len(text) > CONTEXT_CHARS else "")})
+            if out:
+                loc["context"] = out
+
+
 # Where a value is almost always a made-up example: tests, fixtures, examples, documentation.
 _SAMPLE = re.compile(r"(^|/)(tests?|__tests__|spec|specs|fixtures?|mocks?|examples?|samples?|docs?|e2e)(/|$)"
                      r"|\.(test|spec|integration\.test|e2e)\.[a-z0-9]+$|\.(md|mdx|rst|txt)$|\.env\.(example|sample|template)$|(^|/)\.env\.example$",

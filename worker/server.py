@@ -564,7 +564,7 @@ def _collect(job: Job) -> None:
                 "poc": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("poc_description", "poc_script_code")) if s),
                 "asset": asset, "asset_type": "code" if code else "web", "cwe": cwe,
                 "code_locations": [
-                    {k: loc.get(k) for k in ("file", "start_line", "end_line", "snippet", "fix_before", "fix_after")}
+                    {k: loc.get(k) for k in ("file", "start_line", "end_line", "snippet", "fix_before", "fix_after", "context")}
                     for loc in locations
                 ],
                 "tags": ["code-review-ai" if code else "pentest-ai", "needs-review"] + ([str(v["cve"])] if v.get("cve") else []),
@@ -687,6 +687,7 @@ def run_job(job: Job) -> None:
                 # can become vulnerable without a line of the code changing.
                 job.scope = "full"
                 job.findings, did = code_tools.run_tools(source, job.dir / "tools", spec["target"], min(spec["minutes"] * 60, 1800))
+                code_tools.add_context(job.findings, source)
                 ran = [tool for tool, result in did.items() if isinstance(result, int)]
                 job.detail = "; ".join(f"{tool}: {result if not isinstance(result, int) else str(result) + ' findings'}" for tool, result in did.items())
                 job.status, job.cost = ("completed", 0.0) if ran else ("failed", 0.0)
@@ -707,6 +708,8 @@ def run_job(job: Job) -> None:
         code = job.proc.wait()
         job._stop.set()
         _collect(job)
+        if spec["kind"] == "repository":
+            code_tools.add_context(job.findings, job.dir / "source")
         if "limit" in job.detail or "wander" in job.detail:
             job.status = "stopped"
         elif code == 0:
