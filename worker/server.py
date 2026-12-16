@@ -533,44 +533,50 @@ def _collect(job: Job) -> None:
     target = job.spec["target"].rstrip("/")
     code = job.spec["kind"] == "repository"
     out = job.dir / "findings.jsonl"
+    for v in vulns if isinstance(vulns, list) else []:
+        endpoint = str(v.get("endpoint") or "")
+        locations = [loc for loc in (v.get("code_locations") or []) if isinstance(loc, dict)]
+        if code:
+            # A path inside the clone is shown relative to the repository.
+            place = endpoint.split(",")[0].strip()
+            if locations and locations[0].get("file"):
+                place = str(locations[0]["file"])
+                if locations[0].get("start_line"):
+                    place += f":{locations[0]['start_line']}"
+            for prefix in (str(job.dir / "source") + "/", "/workspace/source/", "source/"):
+                if place.startswith(prefix):
+                    place = place[len(prefix):]
+            asset = f"{target}:{place}" if place else target
+        else:
+            asset = (target + endpoint.split(",")[0]) if endpoint.startswith("/") else (endpoint or job.spec["target"])
+        cwe = str(v.get("cwe") or "")
+        if cwe and not cwe.startswith("CWE-"):
+            cwe = "CWE-" + cwe
+        finding = {
+            "id": "strix:" + str(v.get("id", "")),
+            "source": "strix",
+            "severity": str(v.get("severity", "info")).lower(),
+            "confidence": "Manual Review Required",
+            "title": str(v.get("title", "")),
+            "description": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("description", "impact", "technical_analysis")) if s),
+            "remediation": str(v.get("remediation_steps", "")),
+            "poc": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("poc_description", "poc_script_code")) if s),
+            "asset": asset, "asset_type": "code" if code else "web", "cwe": cwe,
+            "code_locations": [
+                {k: loc.get(k) for k in ("file", "start_line", "end_line", "snippet", "fix_before", "fix_after", "context")}
+                for loc in locations
+            ],
+            "tags": ["code-review-ai" if code else "pentest-ai", "needs-review"] + ([str(v["cve"])] if v.get("cve") else []),
+        }
+        if v.get("cve"):
+            finding["cve"] = str(v["cve"]).upper()
+        job.findings.append(finding)
+    # Annotate any CVE a finding names with its real-world exploitability (EPSS,
+    # CISA KEV); this also reorders job.findings. Best-effort, never raises.
+    code_tools.exploitability.enrich_findings(job.findings)
     with out.open("w") as fh:
-        for v in vulns if isinstance(vulns, list) else []:
-            endpoint = str(v.get("endpoint") or "")
-            locations = [loc for loc in (v.get("code_locations") or []) if isinstance(loc, dict)]
-            if code:
-                # A path inside the clone is shown relative to the repository.
-                place = endpoint.split(",")[0].strip()
-                if locations and locations[0].get("file"):
-                    place = str(locations[0]["file"])
-                    if locations[0].get("start_line"):
-                        place += f":{locations[0]['start_line']}"
-                for prefix in (str(job.dir / "source") + "/", "/workspace/source/", "source/"):
-                    if place.startswith(prefix):
-                        place = place[len(prefix):]
-                asset = f"{target}:{place}" if place else target
-            else:
-                asset = (target + endpoint.split(",")[0]) if endpoint.startswith("/") else (endpoint or job.spec["target"])
-            cwe = str(v.get("cwe") or "")
-            if cwe and not cwe.startswith("CWE-"):
-                cwe = "CWE-" + cwe
-            finding = {
-                "id": "strix:" + str(v.get("id", "")),
-                "source": "strix",
-                "severity": str(v.get("severity", "info")).lower(),
-                "confidence": "Manual Review Required",
-                "title": str(v.get("title", "")),
-                "description": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("description", "impact", "technical_analysis")) if s),
-                "remediation": str(v.get("remediation_steps", "")),
-                "poc": "\n\n".join(s for s in (str(v.get(k, "")) for k in ("poc_description", "poc_script_code")) if s),
-                "asset": asset, "asset_type": "code" if code else "web", "cwe": cwe,
-                "code_locations": [
-                    {k: loc.get(k) for k in ("file", "start_line", "end_line", "snippet", "fix_before", "fix_after", "context")}
-                    for loc in locations
-                ],
-                "tags": ["code-review-ai" if code else "pentest-ai", "needs-review"] + ([str(v["cve"])] if v.get("cve") else []),
-            }
+        for finding in job.findings:
             fh.write(json.dumps(finding) + "\n")
-            job.findings.append(finding)
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")

@@ -28,6 +28,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import exploitability
+
 RULES = "/opt/opengrep-rules"
 # Past this many findings of one tool the rest are counted, not listed.
 MAX_PER_TOOL = 80
@@ -394,6 +396,9 @@ def read_osv(data: dict, source: Path, target: str) -> list[dict]:
                         "todo": f"לעדכן את {name} לגרסה {fixed} ומעלה." if fixed else f"לעדכן את {name} לגרסה שבה החולשה תוקנה.",
                     },
                 )
+                # The chosen CVE, so exploitability enrichment need not parse the title.
+                if advisory.upper().startswith("CVE-"):
+                    finding["cve"] = advisory.upper()
                 if dev_lib:
                     finding["tags"].append("dev-only")
                 findings.append(finding)
@@ -513,10 +518,13 @@ def _commands(source: Path, out: Path) -> dict:
     }
 
 
-def run_tools(source: Path, out: Path, target: str, seconds: int, which=shutil.which, run=subprocess.run) -> tuple[list[dict], dict]:
+def run_tools(source: Path, out: Path, target: str, seconds: int, which=shutil.which, run=subprocess.run,
+              enrich=exploitability.enrich_findings) -> tuple[list[dict], dict]:
     """Runs every tool that is installed. Returns the findings, worst first, and
     what each tool did: a number of findings, or the reason it gave none. A tool
-    that is missing or breaks does not stop the others."""
+    that is missing or breaks does not stop the others. Findings that name a CVE
+    are annotated with their real-world exploitability (EPSS, CISA KEV), and that
+    reorders them within each severity; `enrich` is injected so a test can skip it."""
     out.mkdir(parents=True, exist_ok=True)
     findings: list[dict] = []
     did: dict = {}
@@ -547,6 +555,8 @@ def run_tools(source: Path, out: Path, target: str, seconds: int, which=shutil.w
         found = sorted(read(data, source, target), key=lambda f: SEVERITY_ORDER.index(f["severity"]))
         did[tool] = len(found)
         findings.extend(found[:MAX_PER_TOOL])
-    # Worst first, and among equals a secret before risky code before a library: a list is read from the top.
-    findings.sort(key=lambda f: (SEVERITY_ORDER.index(f["severity"]), TOOL_ORDER.index(f["source"])))
+    # Annotate CVEs with real-world exploitability and reorder: worst first, and
+    # within one severity an actively-exploited CVE first, then a secret before
+    # risky code before a library, then higher EPSS. A list is read from the top.
+    enrich(findings)
     return findings, did
