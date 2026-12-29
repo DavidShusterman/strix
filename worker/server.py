@@ -667,6 +667,20 @@ def lock_problem() -> str | None:
 _API_BASES = ("LLM_API_BASE", "OPENAI_API_BASE", "OPENAI_BASE_URL", "LITELLM_BASE_URL", "OLLAMA_API_BASE")
 # Helpers of the main model that may live elsewhere.
 _HELPER_BASES = ("DEDUPE_LLM_API_BASE", "ACTION_APPROVAL_API_BASE")
+# Hosts Strix's own tooling reaches during a test: its default web search (DuckDuckGo)
+# and the places it fetches tools and payloads from. None of these is a pentest target,
+# so the lock lets them through — the lock exists to keep the agent off OTHER sites, not
+# to starve Strix of the infrastructure it needs to work. A first real run on a locked
+# target exited with a fatal error after reaching for exactly these and finding the
+# network unreachable. Set PENTEST_LOCK_NO_TOOLING=1 to drop them (then only the
+# PERPLEXITY/EXA search hosts and PENTEST_ALLOW_HOSTS open any non-target host).
+_STRIX_HOSTS = (
+    "duckduckgo.com", "html.duckduckgo.com", "lite.duckduckgo.com",
+    "links.duckduckgo.com", "start.duckduckgo.com", "external-content.duckduckgo.com",
+    "pypi.org", "files.pythonhosted.org",
+    "github.com", "api.github.com", "raw.githubusercontent.com",
+    "codeload.github.com", "objects.githubusercontent.com",
+)
 
 
 def _model_host(url: str) -> dict | None:
@@ -678,14 +692,17 @@ def _model_host(url: str) -> dict | None:
 
 
 def _own_hosts(env: dict) -> list[dict]:
-    """What Strix itself must reach during a test: its model, its web search when
-    it has one, and what the operator added. Empty when the model's address is
-    not known, because a test locked away from its model cannot run."""
+    """What Strix itself must reach during a test: its model, its own tooling and
+    web search, the paid search providers it has keys for, and what the operator
+    added. Empty when the model's address is not known, because a test locked away
+    from its model cannot run."""
     base = next((env[name] for name in _API_BASES if env.get(name)), "")
     main = _model_host(base or (OPENROUTER if env.get("STRIX_LLM", "").startswith("openrouter/") else ""))
     if not main:
         return []
     out = [main, *filter(None, (_model_host(env.get(name, "")) for name in _HELPER_BASES))]
+    if env.get("PENTEST_LOCK_NO_TOOLING", "").strip().lower() not in ("1", "true", "yes"):
+        out += [{"host": host, "ports": [443]} for host in _STRIX_HOSTS]
     for key, host in (("PERPLEXITY_API_KEY", "api.perplexity.ai"), ("EXA_API_KEY", "api.exa.ai")):
         if env.get(key):
             out.append({"host": host, "ports": [443]})
