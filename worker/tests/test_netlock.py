@@ -250,7 +250,9 @@ class WorkerTest(unittest.TestCase):
 
     def test_what_a_test_may_reach(self):
         self.set(SCOPE_LOCK="auto", lock_problem=lambda: None)
-        env = {"STRIX_LLM": "openrouter/a/b", "PENTEST_ALLOW_HOSTS": "oast.example, x.example:8443"}
+        # NO_TOOLING keeps this to the target, the model and what the operator added.
+        env = {"STRIX_LLM": "openrouter/a/b", "PENTEST_ALLOW_HOSTS": "oast.example, x.example:8443",
+               "PENTEST_LOCK_NO_TOOLING": "1"}
         spec = {**SITE, "host": "shop.com", "port": 443}
         config = server.lock_config(spec, env)
         self.assertEqual([(a["host"], a["ports"]) for a in config["allow"]],
@@ -258,6 +260,21 @@ class WorkerTest(unittest.TestCase):
         self.assertFalse(config["allow"][0]["internal"])
         # A model whose address we do not know: no lock, rather than a test that cannot think.
         self.assertIsNone(server.lock_config(spec, {"STRIX_LLM": "other/model"}))
+
+    def test_strix_tooling_is_allowed_but_is_not_the_target(self):
+        # By default Strix's own search and tool-fetch hosts are allowed, so the lock
+        # starves off-target sites and not Strix itself. They are never the target or internal.
+        self.set(SCOPE_LOCK="auto", lock_problem=lambda: None)
+        spec = {**SITE, "host": "shop.com", "port": 443}
+        allowed = {a["host"] for a in server.lock_config(spec, {"STRIX_LLM": "openrouter/a/b"})["allow"]}
+        self.assertIn("duckduckgo.com", allowed)
+        self.assertIn("pypi.org", allowed)
+        self.assertIn("raw.githubusercontent.com", allowed)
+        self.assertTrue(set(server._STRIX_HOSTS) <= allowed)
+        # The flag drops every one of them again.
+        off = {a["host"] for a in server.lock_config(spec, {"STRIX_LLM": "openrouter/a/b", "PENTEST_LOCK_NO_TOOLING": "1"})["allow"]}
+        self.assertFalse(set(server._STRIX_HOSTS) & off)
+        self.assertEqual(off, {"shop.com", "openrouter.ai"})
 
     def test_scan_and_code_leads_are_told_apart(self):
         text = server._scope("https://shop.com", ["[high] sql at api/db.ts:7"], scan_hints=["Software seen: PHP 7.4"])
