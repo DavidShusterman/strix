@@ -365,6 +365,79 @@ def available() -> bool:
             return False
 
 
+def _in_child(step) -> str:
+    """What a step gives in a process of its own: a filter stays on the process that takes it."""
+    out, into = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            said = step()
+        except BaseException as exc:  # noqa: BLE001 - the answer is the point
+            said = f"{type(exc).__name__}: {exc}"
+        os.write(into, said.encode()[:500])
+        os._exit(0)
+    os.close(into)
+    said = os.read(out, 500).decode(errors="replace")
+    os.close(out)
+    status = os.waitpid(pid, 0)[1]
+    return said or f"the process died (status {status})"
+
+
+def _listens() -> str:
+    _install()
+    return "ok"
+
+
+def _reads_child() -> str:
+    marker = ctypes.create_string_buffer(b"lock")
+    hold, release = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(release)
+        os.read(hold, 1)
+        os._exit(0)
+    try:
+        with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+            mem.seek(ctypes.addressof(marker))
+            return "ok" if mem.read(4) == b"lock" else "read something else"
+    finally:
+        os.close(release)
+        os.waitpid(pid, 0)
+
+
+def _run(command: list[str]) -> str:
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return "ok" if done.returncode == 0 else f"exit {done.returncode} {' '.join(done.stderr.split())[-300:]}".strip()
+
+
+def _first_line(path: str, starts: str = "") -> str:
+    try:
+        with open(path) as fh:
+            return next((line.strip() for line in fh if line.startswith(starts)), "none")
+    except OSError as exc:
+        return str(exc.strerror)
+
+
+def diagnose() -> dict[str, str]:
+    """Where the lock stops working on this machine, one step at a time, for the log.
+    Every step runs in a short-lived process of its own and changes nothing."""
+    return {
+        "kernel": f"{platform.release()} {platform.version()} {platform.machine()}",
+        "uid": str(os.getuid()),
+        "own filters": f"{_first_line('/proc/self/status', 'Seccomp:')} {_first_line('/proc/self/status', 'Seccomp_filters:')}",
+        "filter actions": _first_line("/proc/sys/kernel/seccomp/actions_avail"),
+        "ptrace scope": _first_line("/proc/sys/kernel/yama/ptrace_scope"),
+        "filter that asks": _in_child(_listens),
+        "read a child's memory": _in_child(_reads_child),
+        "run a command": _run([*wrap({"allow": []}), "true"]),
+        # The other way to do this, should the filter never work here.
+        "own network namespace": _run(["unshare", "-Urn", "true"]),
+    }
+
+
 def wrap(config: dict) -> list[str]:
     """What goes before a command to run it under the lock."""
     return [sys.executable, os.path.abspath(__file__), json.dumps(config), "--"]

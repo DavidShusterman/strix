@@ -961,6 +961,9 @@ def main():
         print("WARNING: PENTEST_WORKER_KEY is not set; refusing every job until it is", flush=True)
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     print(f"network lock: {SCOPE_LOCK}, {'works here' if lock_works() else 'DOES NOT WORK on this machine'}", flush=True)
+    if SCOPE_LOCK != "off" and not lock_works():
+        for step, result in netlock.diagnose().items():
+            print(f"network lock, {step}: {result}", flush=True)
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"8200 strix worker listening on :{port}", flush=True)
