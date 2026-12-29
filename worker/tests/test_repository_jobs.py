@@ -101,7 +101,9 @@ class Refusals(unittest.TestCase):
         # A site scope asks the agent to take screenshots as evidence of the work.
         self.assertIn("agent-browser screenshot", text)
         self.refused("hints are for a site", hints=["x"])
+        self.refused("scanHints are for a site", scanHints=["x"])
         self.refused("hints must be a list", hints="x")
+        self.refused("scanHints must be a list", scanHints=[1])
         self.refused("hints must be a list", hints=["x"] * (server.MAX_HINTS + 1))
 
     def test_a_job_returns_the_screenshots_it_took(self):
