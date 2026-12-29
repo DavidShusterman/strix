@@ -13,10 +13,9 @@ around the sandbox:
   * a watchdog re-checks the target every 30 seconds and stops the run after
     three failures in a row, so a dead target cannot send the agent wandering.
 
-A site test also runs under a network lock (netlock.py): the kernel lets it reach
-the target, the model provider and nothing else. /health and every site job say
-whether it is on ("scopeLock"), and a job lists the addresses it was refused
-("blocked"). PENTEST_SCOPE_LOCK:
+A site test also runs under a network lock (netlock.py): in a closed network that
+reaches the target, the model provider and nothing else. /health and every site
+job say whether it is on ("scopeLock"). PENTEST_SCOPE_LOCK:
   auto (default)  on wherever the machine allows it, else the test runs without
   required        a site test is refused where the lock does not work
   off             never
@@ -45,6 +44,7 @@ from __future__ import annotations
 
 import base64
 import code_tools
+import functools
 import ipaddress
 import json
 import netlock
@@ -317,7 +317,7 @@ class Job:
             "commit": self.commit, "baseCommit": self.spec.get("baseCommit"),
             "scope": self.scope, "changedFiles": len(self.changed),
             "hints": len(self.spec.get("hints") or []), "scanHints": len(self.spec.get("scanHints") or []),
-            "scopeLock": self.scope_lock, "blocked": _blocked(self),
+            "scopeLock": self.scope_lock,
             "costUsd": self.cost, "usage": self.usage, "findingsCount": len(self.findings),
             "findings": self.findings,
             "report": self.report,
@@ -325,7 +325,6 @@ class Job:
 
 
 MAX_HINTS = 25
-MAX_BLOCKED = 50
 REPORT_CHARS = 20000
 # How many screenshots a job returns, and the ceilings that keep one response sane.
 MAX_SHOTS = 10
@@ -656,15 +655,12 @@ SCOPE_LOCK = os.environ.get("PENTEST_SCOPE_LOCK", "auto").strip().lower() or "au
 if SCOPE_LOCK not in ("auto", "required", "off"):
     # A misspelt "required" must not quietly mean something weaker.
     SCOPE_LOCK = "required"
-_lock_works: bool | None = None
 
 
-def lock_works() -> bool:
-    """Whether the network lock works on this machine. Tried once, for real."""
-    global _lock_works
-    if _lock_works is None:
-        _lock_works = netlock.available()
-    return _lock_works
+@functools.cache
+def lock_problem() -> str | None:
+    """Why the network lock does not work on this machine, or None. Tried once, for real."""
+    return netlock.problem()
 
 
 # The names Strix reads its model's address from, in its order (strix/config/settings.py).
@@ -700,39 +696,22 @@ def _own_hosts(env: dict) -> list[dict]:
     return out
 
 
-def lock_config(spec: dict, env: dict, log: Path) -> dict | None:
+def lock_config(spec: dict, env: dict) -> dict | None:
     """The network lock of a site test, or None when it runs without one."""
     if SCOPE_LOCK == "off":
         return None
     own = _own_hosts(env)
-    if not own or not lock_works():
+    if not own or lock_problem():
         return None
     # A site's http and https are one site, as in helpers/pentest.sh.
     ports = [443, 80] if spec["port"] in (443, 80) else [spec["port"]]
     internal = {h.strip().lower() for h in env.get("PENTEST_ALLOW_INTERNAL_TARGET", "").split(",") if h.strip()}
-    return {"allow": [{"host": spec["host"], "ports": ports, "internal": spec["host"].lower() in internal}, *own],
-            "deny_loopback": [int(env.get("PORT") or "8080")], "log": str(log)}
+    return {"allow": [{"host": spec["host"], "ports": ports, "internal": spec["host"].lower() in internal}, *own]}
 
 
 def check_lock(spec: dict) -> None:
-    if SCOPE_LOCK == "required" and spec["kind"] == "site" and lock_config(spec, dict(os.environ), Path("/dev/null")) is None:
+    if SCOPE_LOCK == "required" and spec["kind"] == "site" and lock_config(spec, dict(os.environ)) is None:
         raise Refused("the network lock is required and does not work here; nothing was tested")
-
-
-def _blocked(job: Job) -> list[str]:
-    """The addresses the lock refused, as address:port, first seen first."""
-    try:
-        lines = (job.dir / "blocked.jsonl").read_text().splitlines()
-    except OSError:
-        return []
-    out = []
-    for line in lines[:MAX_BLOCKED]:
-        try:
-            row = json.loads(line)
-            out.append(f"{row['address']}:{row['port']}")
-        except (ValueError, KeyError, TypeError):
-            continue
-    return out
 
 
 def _get_json(url: str, key: str) -> dict:
@@ -818,7 +797,7 @@ def run_job(job: Job) -> None:
             shots = job.dir / "shots"
             shots.mkdir(parents=True, exist_ok=True)
             env["AGENT_BROWSER_SCREENSHOT_DIR"] = str(shots)
-            lock = lock_config(spec, env, job.dir / "blocked.jsonl")
+            lock = lock_config(spec, env)
             job.scope_lock = lock is not None
             cmd = [*(netlock.wrap(lock) if lock else []),
                    STRIX_BIN, "-n", "-t", spec["target"], "-m", spec["mode"], "--max-budget", str(spec["budget"]),
@@ -903,7 +882,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "configured": bool(os.environ.get("PENTEST_WORKER_KEY")) and bool(os.environ.get("LLM_API_KEY")),
                 "busy": bool(STATE.current and STATE.current.status == "running"),
-                "scopeLock": SCOPE_LOCK != "off" and lock_works(),
+                "scopeLock": SCOPE_LOCK != "off" and lock_problem() is None,
             })
             return
         if not self._authed():
@@ -960,10 +939,8 @@ def main():
     if not os.environ.get("PENTEST_WORKER_KEY"):
         print("WARNING: PENTEST_WORKER_KEY is not set; refusing every job until it is", flush=True)
     WORKSPACE.mkdir(parents=True, exist_ok=True)
-    print(f"network lock: {SCOPE_LOCK}, {'works here' if lock_works() else 'DOES NOT WORK on this machine'}", flush=True)
-    if SCOPE_LOCK != "off" and not lock_works():
-        for step, result in netlock.diagnose().items():
-            print(f"network lock, {step}: {result}", flush=True)
+    why = lock_problem()
+    print(f"network lock: {SCOPE_LOCK}, {f'DOES NOT WORK on this machine: {why}' if why else 'works here'}", flush=True)
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"8200 strix worker listening on :{port}", flush=True)
