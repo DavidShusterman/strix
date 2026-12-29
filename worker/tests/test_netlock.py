@@ -139,6 +139,10 @@ class LockTest(unittest.TestCase):
         self.assertEqual([json.loads(line) for line in self.log.read_text().splitlines()],
                          [{"address": ADDRESS, "port": int(ports[1])}])
 
+    def test_the_diagnosis_says_ok_where_the_lock_works(self):
+        found = netlock.diagnose()
+        self.assertEqual({found[step] for step in ("filter that asks", "read a child's memory", "run a command")}, {"ok"}, found)
+
     def test_passes_on_output_exit_code_and_signals(self):
         done = subprocess.run([*netlock.wrap(self.config), "sh", "-c", "echo hi; exit 7"], capture_output=True, text=True)
         self.assertEqual((done.stdout, done.returncode), ("hi\n", 7))
@@ -164,6 +168,16 @@ class LockTest(unittest.TestCase):
                 return
             time.sleep(0.1)
         self.fail("the command is still running")
+
+
+class DiagnosisTest(unittest.TestCase):
+    def test_a_refused_step_is_named_and_harms_nothing(self):
+        def refused():
+            raise OSError(16, "Device or resource busy")
+        self.assertIn("Device or resource busy", netlock._in_child(refused))
+        self.assertIn("died", netlock._in_child(lambda: os.kill(os.getpid(), signal.SIGKILL)))
+        self.assertTrue(netlock._run(["false"]).startswith("exit 1"))
+        self.assertIn("FileNotFoundError", netlock._run(["/no/such/tool"]))
 
 
 SITE = {"kind": "site", "host": ADDRESS or "", "scheme": "http", "baseCommit": None, "authorization": "ok",
